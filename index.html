@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Music">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+  <title>Music</title>
+  <link rel="manifest" href="./manifest.json">
+  <link id="apple-touch-icon-link" rel="apple-touch-icon" href="">
+  <link rel="stylesheet" href="./style.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsmediatags/3.9.5/jsmediatags.min.js" defer></script>
+</head>
+<body>
+  <div id="app">
+    <!-- Top Frosted Navigation Bar -->
+    <header id="top-nav" class="frosted-bar">
+      <div class="top-nav-inner">
+        <div class="nav-left" id="nav-left-slot"></div>
+        <div class="nav-center-title" id="nav-compact-title">ライブラリ</div>
+        <div class="nav-right" id="nav-right-slot"></div>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main id="main-scroll">
+      <!-- TAB 1: LIBRARY -->
+      <section id="view-library" class="tab-view active">
+        <div class="large-title-wrap">
+          <h1 class="large-title">ライブラリ</h1>
+          <button class="pill-add-btn" id="btn-add-tracks-top" aria-label="曲を追加">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>曲を追加</span>
+          </button>
+        </div>
+
+        <div class="library-quick-actions" id="library-quick-actions">
+          <button class="quick-play-btn" id="btn-play-all">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l11.06-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>
+            <span>再生</span>
+          </button>
+          <button class="quick-play-btn" id="btn-shuffle-all">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+            <span>シャッフル</span>
+          </button>
+        </div>
+
+        <div id="recent-section" class="content-section hidden">
+          <h2 class="section-heading">最近追加した項目</h2>
+          <div id="recent-grid" class="album-grid"></div>
+        </div>
+
+        <div class="content-section">
+          <div class="section-heading-row">
+            <h2 class="section-heading">すべての曲</h2>
+            <span id="library-count-badge" class="muted-count">0曲</span>
+          </div>
+          <div id="library-empty" class="empty-state">
+            <div class="empty-icon-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            </div>
+            <h3>ライブラリは空です</h3>
+            <p>iPhoneの「ファイル」やiCloud Driveから音声ファイル（MP3 / M4A / WAV）を読み込むと、オフラインで再生できます。</p>
+            <button class="primary-accent-btn" id="btn-add-tracks-empty">音声ファイルを読み込む</button>
+          </div>
+          <ul id="library-track-list" class="track-list"></ul>
+        </div>
+      </section>
+
+      <!-- TAB 2: PLAYLISTS -->
+      <section id="view-playlists" class="tab-view">
+        <!-- Playlist Overview -->
+        <div id="playlists-overview">
+          <div class="large-title-wrap">
+            <h1 class="large-title">プレイリスト</h1>
+            <button class="pill-add-btn" id="btn-create-playlist" aria-label="新規プレイリスト">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              <span>新規作成</span>
+            </button>
+          </div>
+          <div id="playlists-empty" class="empty-state">
+            <div class="empty-icon-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            </div>
+            <h3>プレイリストがありません</h3>
+            <p>お気に入りの曲をまとめて、好きな順番に並び替えられます。</p>
+            <button class="primary-accent-btn" id="btn-create-playlist-empty">プレイリストを作成</button>
+          </div>
+          <ul id="playlist-list" class="playlist-list"></ul>
+        </div>
+
+        <!-- Playlist Detail -->
+        <div id="playlist-detail" class="hidden">
+          <div class="pl-detail-header">
+            <div class="pl-cover-box" id="pl-detail-cover-box">
+              <img id="pl-detail-cover-img" class="hidden" alt="プレイリストカバー">
+              <div id="pl-detail-cover-placeholder" class="art-placeholder large">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+              </div>
+              <button class="pl-cover-edit-badge hidden" id="btn-pl-change-cover" aria-label="カバーを変更">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              </button>
+            </div>
+            <h2 id="pl-detail-name" class="pl-detail-title">プレイリスト名</h2>
+            <p id="pl-detail-meta" class="pl-detail-subtitle">0曲</p>
+            <div class="pl-detail-actions" id="pl-normal-actions">
+              <button class="quick-play-btn" id="btn-pl-play">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l11.06-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>
+                <span>再生</span>
+              </button>
+              <button class="quick-play-btn" id="btn-pl-shuffle">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+                <span>シャッフル</span>
+              </button>
+            </div>
+            <div class="pl-edit-toolbar hidden" id="pl-edit-actions">
+              <button class="secondary-pill-btn" id="btn-pl-add-songs">曲を追加</button>
+              <button class="secondary-pill-btn" id="btn-pl-rename">名前変更</button>
+              <button class="danger-pill-btn" id="btn-pl-delete">削除</button>
+            </div>
+            <p class="edit-hint hidden" id="pl-reorder-hint">右端の三本線ハンドルを上下にドラッグして曲順を変更できます</p>
+          </div>
+          <ul id="pl-track-list" class="track-list"></ul>
+          <div id="pl-tracks-empty" class="empty-state compact hidden">
+            <p>このプレイリストにはまだ曲がありません。</p>
+            <button class="primary-accent-btn" id="btn-pl-add-songs-empty">ライブラリから曲を追加</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: SEARCH -->
+      <section id="view-search" class="tab-view">
+        <div class="large-title-wrap">
+          <h1 class="large-title">検索</h1>
+        </div>
+        <div class="search-bar-container">
+          <div class="ios-search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+            <input type="search" id="search-input" placeholder="曲名、アーティスト、アルバム" autocomplete="off">
+            <button id="btn-search-clear" class="search-clear-btn hidden" aria-label="クリア">
+              <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="10"/><path d="M15 9l-6 6M9 9l6 6" stroke="var(--bg-primary)" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="search-results-container">
+          <ul id="search-track-list" class="track-list"></ul>
+          <div id="search-empty" class="empty-state compact hidden">
+            <p>一致する曲が見つかりませんでした</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MANAGE & MIGRATION -->
+      <section id="view-manage" class="tab-view">
+        <div class="large-title-wrap">
+          <h1 class="large-title">管理・移行</h1>
+        </div>
+
+        <!-- Status Summary Strip -->
+        <div class="summary-strip-card">
+          <div class="summary-metric">
+            <span class="summary-label">保存済みの曲</span>
+            <strong id="manage-track-count" class="summary-value">0曲</strong>
+          </div>
+          <div class="summary-divider"></div>
+          <div class="summary-metric">
+            <span class="summary-label">プレイリスト</span>
+            <strong id="manage-playlist-count" class="summary-value">0個</strong>
+          </div>
+          <div class="summary-divider"></div>
+          <div class="summary-metric">
+            <span class="summary-label">未復元</span>
+            <strong id="manage-missing-count" class="summary-value">0曲</strong>
+          </div>
+        </div>
+
+        <!-- iOS Storage Style Card -->
+        <div class="ios-card storage-card">
+          <div class="storage-card-header">
+            <div class="storage-title-block">
+              <h2 class="card-title">アプリストレージ</h2>
+              <div class="storage-primary-numbers">
+                <span id="storage-used-text" class="storage-big-num">0 MB 使用中</span>
+                <span id="storage-quota-text" class="storage-sub-num">上限目安 計測中...</span>
+              </div>
+            </div>
+            <!-- Ring Indicator -->
+            <div class="storage-ring-wrap" aria-hidden="true">
+              <svg class="storage-ring" viewBox="0 0 64 64">
+                <circle class="ring-bg" cx="32" cy="32" r="26"></circle>
+                <circle id="ring-meta-arc" class="ring-seg-meta" cx="32" cy="32" r="26"></circle>
+                <circle id="ring-audio-arc" class="ring-seg-audio" cx="32" cy="32" r="26"></circle>
+              </svg>
+              <span id="storage-percent-label" class="ring-percent">0%</span>
+            </div>
+          </div>
+
+          <!-- iPhone Storage Segmented Bar -->
+          <div class="ios-storage-bar" role="img" aria-label="ストレージ使用内訳">
+            <div id="bar-seg-audio" class="bar-seg seg-audio" style="width: 0%"></div>
+            <div id="bar-seg-meta" class="bar-seg seg-meta" style="width: 0%"></div>
+            <div id="bar-seg-free" class="bar-seg seg-free" style="flex: 1"></div>
+          </div>
+
+          <!-- Legend -->
+          <div class="storage-legend">
+            <div class="legend-item">
+              <span class="legend-dot dot-audio"></span>
+              <div class="legend-text">
+                <span class="legend-name">音声ファイル本体</span>
+                <span id="legend-audio-val" class="legend-val">0 MB (0%)</span>
+              </div>
+            </div>
+            <div class="legend-item">
+              <span class="legend-dot dot-meta"></span>
+              <div class="legend-text">
+                <span class="legend-name">アートワーク・情報</span>
+                <span id="legend-meta-val" class="legend-val">0 MB (0%)</span>
+              </div>
+            </div>
+            <div class="legend-item">
+              <span class="legend-dot dot-free"></span>
+              <div class="legend-text">
+                <span class="legend-name">残り空き容量の目安</span>
+                <span id="legend-free-val" class="legend-val">計測中...</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Remaining Songs Estimate Banner -->
+          <div class="capacity-estimate-box">
+            <div class="capacity-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            </div>
+            <div class="capacity-copy">
+              <strong id="capacity-songs-text">あと約 -- 曲 保存できます</strong>
+              <span id="capacity-basis-text">1曲あたり標準 5.0 MB 換算</span>
+            </div>
+          </div>
+
+          <!-- Largest Tracks Accordion -->
+          <div class="heavy-tracks-section">
+            <button class="heavy-tracks-toggle" id="btn-toggle-heavy-tracks">
+              <span>容量が大きい曲を確認・整理</span>
+              <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+            <div id="heavy-tracks-panel" class="heavy-tracks-panel hidden">
+              <ul id="heavy-tracks-list" class="heavy-list"></ul>
+              <p id="heavy-tracks-empty" class="muted-note hidden">保存されている音声ファイルはありません。</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Migration Section Heading -->
+        <h2 class="section-heading manage-sub-heading">機種変更・データ引き継ぎ</h2>
+
+        <!-- Card 1: Old iPhone (Backup) -->
+        <div class="ios-card migration-card">
+          <div class="card-badge">旧iPhoneでの準備</div>
+          <h3 class="migration-title">プレイリストと曲情報をバックアップ</h3>
+          <p class="migration-desc">作成したプレイリスト構成・曲順・ジャケット画像・曲情報を1つのバックアップファイルにまとめます。</p>
+          <div class="tip-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <span>音声ファイル本体は<strong>iCloud Driveの1つのフォルダ</strong>にまとめておくと、新しいiPhoneでの移行が一瞬で終わります。</span>
+          </div>
+          <button class="primary-accent-btn full-width" id="btn-export-backup">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>バックアップファイルを保存</span>
+          </button>
+        </div>
+
+        <!-- Card 2: New iPhone (Smart Restore Wizard) -->
+        <div class="ios-card migration-card">
+          <div class="card-badge accent">新iPhoneでの復元</div>
+          <h3 class="migration-title">2ステップでかんたん自動引き継ぎ</h3>
+
+          <!-- Step 1 -->
+          <div class="wizard-step" id="wizard-step-1">
+            <div class="step-header">
+              <span class="step-num">1</span>
+              <div>
+                <strong>バックアップファイルを読み込む</strong>
+                <p>プレイリスト構成と曲のリストを先に復元します。</p>
+              </div>
+            </div>
+            <button class="secondary-action-btn full-width" id="btn-import-backup">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              <span>バックアップファイルを選択</span>
+            </button>
+          </div>
+
+          <div class="wizard-connector"></div>
+
+          <!-- Step 2 -->
+          <div class="wizard-step" id="wizard-step-2">
+            <div class="step-header">
+              <span class="step-num">2</span>
+              <div>
+                <strong>音声ファイルをまとめて選んで自動紐付け</strong>
+                <p>iCloud Drive等から音声ファイルを全選択すると、元のプレイリスト位置へ自動で一括復元します。</p>
+              </div>
+            </div>
+            <button class="primary-accent-btn full-width" id="btn-bulk-relink">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              <span>音声ファイルをまとめて選んで復元する</span>
+            </button>
+          </div>
+
+          <!-- Restore Progress Bar -->
+          <div id="restore-progress-box" class="restore-progress-box hidden">
+            <div class="restore-progress-top">
+              <strong id="restore-progress-title">復元中...</strong>
+              <span id="restore-progress-pct">0%</span>
+            </div>
+            <div class="restore-progress-track">
+              <div id="restore-progress-fill" class="restore-progress-fill" style="width: 0%"></div>
+            </div>
+            <p id="restore-progress-detail" class="restore-progress-detail"></p>
+          </div>
+
+          <!-- Missing Tracks Individual Relink List -->
+          <div id="missing-tracks-box" class="missing-tracks-box hidden">
+            <div class="missing-header">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+              <strong id="missing-tracks-heading">音声ファイル未紐付けの曲</strong>
+            </div>
+            <p class="missing-desc">自動一致しなかった曲は、下のボタンから個別にファイルを選んで紐付けできます。</p>
+            <ul id="missing-tracks-list" class="missing-list"></ul>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Frosted Mini Player -->
+    <div id="mini-player" class="mini-player hidden" role="region" aria-label="ミニプレイヤー">
+      <div class="mini-player-left" id="mini-open-trigger">
+        <div class="mini-art-wrap">
+          <img id="mini-art-img" class="hidden" alt="">
+          <div id="mini-art-placeholder" class="art-placeholder mini">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+          </div>
+        </div>
+        <div class="mini-text">
+          <div id="mini-title" class="mini-title">再生停止中</div>
+          <div id="mini-artist" class="mini-artist">曲を選択してください</div>
+        </div>
+      </div>
+      <div class="mini-controls">
+        <button id="mini-btn-play" class="mini-ctrl-btn" aria-label="再生/一時停止">
+          <svg id="mini-icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l11.06-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z"/></svg>
+          <svg id="mini-icon-pause" class="hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4.5" height="16" rx="1.2"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.2"/></svg>
+        </button>
+        <button id="mini-btn-next" class="mini-ctrl-btn" aria-label="次の曲">
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 5.8v12.4a1 1 0 0 0 1.54.84l8.8-6.2a1 1 0 0 0 0-1.68l-8.8-6.2A1 1 0 0 0 4 5.8zm10.5 0v12.4a1 1 0 0 0 1.54.84l6.5-4.58v3.54a1 1 0 1 0 2 0V6a1 1 0 1 0-2 0v3.54l-6.5-4.58A1 1 0 0 0 14.5 5.8z" transform="scale(0.92) translate(1,1)"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Bottom Frosted Tab Bar -->
+    <nav id="tab-bar" class="frosted-bar" aria-label="メインナビゲーション">
+      <button class="tab-item active" data-tab="library">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span>ライブラリ</span>
+      </button>
+      <button class="tab-item" data-tab="playlists">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+        <span>プレイリスト</span>
+      </button>
+      <button class="tab-item" data-tab="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.65" y2="16.65"/></svg>
+        <span>検索</span>
+      </button>
+      <button class="tab-item" data-tab="manage">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+        <span>管理・移行</span>
+      </button>
+    </nav>
+
+    <!-- FULLSCREEN APPLE MUSIC PLAYER OVERLAY -->
+    <div id="full-player" class="full-player" aria-hidden="true">
+      <!-- Animated Dynamic Mesh Gradient Background -->
+      <div class="fp-mesh-bg" id="fp-mesh-bg">
+        <div class="mesh-blob blob-1"></div>
+        <div class="mesh-blob blob-2"></div>
+        <div class="mesh-blob blob-3"></div>
+        <div class="mesh-scrim"></div>
+      </div>
+
+      <div class="fp-content" id="fp-content">
+        <!-- Grabber Handle -->
+        <div class="fp-grabber-zone" id="fp-grabber-zone">
+          <div class="fp-grabber"></div>
+        </div>
+
+        <!-- Artwork Area with Spring Animation -->
+        <div class="fp-artwork-stage">
+          <div class="fp-artwork-card" id="fp-artwork-card">
+            <img id="fp-art-img" class="hidden" alt="アルバムアートワーク">
+            <div id="fp-art-placeholder" class="art-placeholder fp">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- Track Info & More Action -->
+        <div class="fp-info-row">
+          <div class="fp-titles">
+            <div class="marquee-container" id="fp-title-marquee">
+              <span id="fp-title" class="fp-title-text">曲名</span>
+            </div>
+            <div class="marquee-container" id="fp-artist-marquee">
+              <span id="fp-artist" class="fp-artist-text">アーティスト</span>
+            </div>
+          </div>
+          <button id="fp-btn-more" class="fp-circle-btn" aria-label="曲の詳細と編集">
+            <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+          </button>
+        </div>
+
+        <!-- Apple Music Scrubbing Seek Bar -->
+        <div class="fp-seek-section" id="fp-seek-section">
+          <div class="fp-seek-track" id="fp-seek-track">
+            <div class="fp-seek-fill" id="fp-seek-fill" style="width: 0%"></div>
+          </div>
+          <div class="fp-time-row">
+            <span id="fp-time-current">0:00</span>
+            <span id="fp-time-remaining">-0:00</span>
+          </div>
+        </div>
+
+        <!-- Primary Playback Controls -->
+        <div class="fp-main-controls">
+          <button id="fp-btn-prev" class="fp-transport-btn" aria-label="前の曲">
+            <svg viewBox="0 0 36 36" fill="currentColor"><path d="M16.5 18L30 27.2a1.3 1.3 0 0 0 2-1.1V9.9a1.3 1.3 0 0 0-2-1.1L16.5 18zM4 18l13.5 9.2a1.3 1.3 0 0 0 2-1.1V9.9a1.3 1.3 0 0 0-2-1.1L4 18z"/></svg>
+          </button>
+          <button id="fp-btn-play" class="fp-transport-btn primary" aria-label="再生/一時停止">
+            <svg id="fp-icon-play" viewBox="0 0 36 36" fill="currentColor"><path d="M10.5 6.8v22.4a1.6 1.6 0 0 0 2.45 1.36l17.6-11.2a1.6 1.6 0 0 0 0-2.72l-17.6-11.2A1.6 1.6 0 0 0 10.5 6.8z"/></svg>
+            <svg id="fp-icon-pause" class="hidden" viewBox="0 0 36 36" fill="currentColor"><rect x="8.5" y="6" width="6.5" height="24" rx="2"/><rect x="21" y="6" width="6.5" height="24" rx="2"/></svg>
+          </button>
+          <button id="fp-btn-next" class="fp-transport-btn" aria-label="次の曲">
+            <svg viewBox="0 0 36 36" fill="currentColor"><path d="M19.5 18L6 8.8a1.3 1.3 0 0 0-2 1.1v16.2a1.3 1.3 0 0 0 2 1.1L19.5 18zM32 18L18.5 8.8a1.3 1.3 0 0 0-2 1.1v16.2a1.3 1.3 0 0 0 2 1.1L32 18z"/></svg>
+          </button>
+        </div>
+
+        <!-- Bottom Secondary Controls (Shuffle, Repeat, Add to Playlist) -->
+        <div class="fp-bottom-controls">
+          <button id="fp-btn-shuffle" class="fp-sub-btn" aria-label="シャッフル">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+          </button>
+          <button id="fp-btn-repeat" class="fp-sub-btn" aria-label="リピート">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+            <span id="fp-repeat-one-badge" class="repeat-one-badge hidden">1</span>
+          </button>
+          <button id="fp-btn-add-pl" class="fp-sub-btn" aria-label="プレイリストに追加">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL SHEET SYSTEM -->
+    <div id="modal-backdrop" class="modal-backdrop hidden">
+      <div id="modal-sheet" class="modal-sheet">
+        <div class="modal-header">
+          <button id="modal-btn-cancel" class="modal-header-btn">キャンセル</button>
+          <h3 id="modal-title" class="modal-title">編集</h3>
+          <button id="modal-btn-done" class="modal-header-btn accent">完了</button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- TOAST NOTIFICATION -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- HIDDEN FILE INPUTS & AUDIO -->
+    <input type="file" id="input-audio-files" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" multiple class="hidden">
+    <input type="file" id="input-backup-file" accept=".json,application/json" class="hidden">
+    <input type="file" id="input-relink-bulk" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" multiple class="hidden">
+    <input type="file" id="input-relink-single" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" class="hidden">
+    <input type="file" id="input-image-picker" accept="image/*" class="hidden">
+    <audio id="audio-engine" preload="auto" playsinline></audio>
+    <canvas id="color-canvas" width="32" height="32" class="hidden"></canvas>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
