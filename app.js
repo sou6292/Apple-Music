@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v6: Playlist Overview Reordering + Sync Playback + Cache)
+   (v7: iOS Lock-Screen Continuous Playback Fix + 5-Track Lookahead)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -9,6 +9,7 @@ const STORE_TRACKS = 'tracks';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_PLAYLISTS = 'playlists';
 const MAX_URL_CACHE = 15;
+const PRELOAD_AHEAD_COUNT = 5;
 
 const state = {
   tracks: [],
@@ -23,6 +24,8 @@ const state = {
   queueIndex: -1,
   currentTrackId: null,
   isPlaying: false,
+  isTransitioning: false,
+  lastAutoAdvanceAt: 0,
   shuffle: false,
   repeatMode: 'off', // 'off' | 'all' | 'one'
   currentObjectUrl: null,
@@ -424,6 +427,21 @@ function getNextQueueIndex(autoTriggered = false) {
   return nextIdx;
 }
 
+function getProtectedTrackIds() {
+  const keep = new Set();
+  if (state.currentTrackId) keep.add(state.currentTrackId);
+  if (state.queue.length) {
+    const lookAhead = Math.min(PRELOAD_AHEAD_COUNT, state.queue.length - 1);
+    for (let offset = 1; offset <= lookAhead; offset++) {
+      const idx = (state.queueIndex + offset) % state.queue.length;
+      keep.add(state.queue[idx]);
+    }
+    const prevIdx = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
+    keep.add(state.queue[prevIdx]);
+  }
+  return keep;
+}
+
 function touchUrlCache(trackId) {
   if (!urlCache.has(trackId)) return null;
   const entry = urlCache.get(trackId);
@@ -434,16 +452,11 @@ function touchUrlCache(trackId) {
 
 function evictUrlCacheIfNeeded() {
   if (urlCache.size <= MAX_URL_CACHE) return;
-  const nextIdx = getNextQueueIndex(false);
-  const nextId = nextIdx >= 0 ? state.queue[nextIdx] : null;
-  const prevIdx = state.queue.length
-    ? (state.queueIndex - 1 + state.queue.length) % state.queue.length
-    : -1;
-  const prevId = prevIdx >= 0 ? state.queue[prevIdx] : null;
+  const protectedIds = getProtectedTrackIds();
 
   for (const [id, entry] of urlCache.entries()) {
     if (urlCache.size <= MAX_URL_CACHE) break;
-    if (id === state.currentTrackId || id === nextId || id === prevId) continue;
+    if (protectedIds.has(id)) continue;
     URL.revokeObjectURL(entry.url);
     urlCache.delete(id);
   }
@@ -488,16 +501,17 @@ function warmTrackUrl(trackId) {
   return task;
 }
 
-function warmInitialTracks(listIds, count = 4) {
+function warmInitialTracks(listIds, count = 5) {
   const playable = getPlayableTracks(listIds).slice(0, count);
   playable.forEach((id) => warmTrackUrl(id));
 }
 
 function preloadNeighbors() {
   if (!state.queue.length) return;
-  const nextIdx = getNextQueueIndex(false);
-  if (nextIdx >= 0) {
-    warmTrackUrl(state.queue[nextIdx]);
+  const lookAhead = Math.min(PRELOAD_AHEAD_COUNT, state.queue.length - 1);
+  for (let offset = 1; offset <= lookAhead; offset++) {
+    const idx = (state.queueIndex + offset) % state.queue.length;
+    warmTrackUrl(state.queue[idx]);
   }
   if (state.queue.length > 1) {
     const prevIdx = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
@@ -506,6 +520,7 @@ function preloadNeighbors() {
 }
 
 function startPlaybackWithEntrySync(track, entry) {
+  state.isTransitioning = true;
   state.currentObjectUrl = entry.url;
   state.currentMime = entry.mime;
   state.currentTrackId = track.id;
@@ -520,6 +535,7 @@ function startPlaybackWithEntrySync(track, entry) {
     audio.currentTime = 0;
   }
 
+  // Call play() synchronously inside the tap / transition stack
   const playPromise = audio.play();
 
   updatePlayerVisuals(track);
@@ -528,22 +544,28 @@ function startPlaybackWithEntrySync(track, entry) {
   if (playPromise && typeof playPromise.then === 'function') {
     playPromise
       .then(() => {
+        state.isTransitioning = false;
         state.isPlaying = true;
         updatePlayPauseIcons();
         updateMediaSession(track);
+        updatePositionState();
         preloadNeighbors();
       })
       .catch((err) => {
+        state.isTransitioning = false;
+        if (err && err.name === 'AbortError') return;
         state.isPlaying = false;
         updatePlayPauseIcons();
-        if (err && err.name !== 'AbortError') {
+        if (!document.hidden) {
           showToast('もう一度再生ボタンを押してください', 2600);
         }
       });
   } else {
+    state.isTransitioning = false;
     state.isPlaying = true;
     updatePlayPauseIcons();
     updateMediaSession(track);
+    updatePositionState();
     preloadNeighbors();
   }
 }
@@ -590,15 +612,21 @@ function shuffleArray(arr, firstItem = null) {
 async function loadAndPlayCurrentAsync() {
   const trackId = state.queue[state.queueIndex];
   const track = getTrackById(trackId);
-  if (!track) return;
+  if (!track) {
+    state.isTransitioning = false;
+    return;
+  }
 
   if (track.hasAudio === false) {
+    state.isTransitioning = false;
     showToast('音声ファイルが未復元です。「管理・移行」から復元してください');
     return;
   }
 
+  state.isTransitioning = true;
   const result = await warmTrackUrl(track.id);
   if (!result || !result.url) {
+    state.isTransitioning = false;
     track.hasAudio = false;
     await dbPut(STORE_TRACKS, track);
     renderAll();
@@ -623,6 +651,7 @@ function togglePlayPause() {
     if (allIds.length) playTrackFromList(allIds[0], allIds);
     return;
   }
+  state.isTransitioning = false;
   audio.muted = false;
   audio.volume = 1;
   if (audio.paused) {
@@ -646,22 +675,35 @@ function playNext(autoTriggered = false) {
   if (!state.queue.length) return;
 
   if (autoTriggered && state.repeatMode === 'one') {
+    state.isTransitioning = true;
     audio.currentTime = 0;
-    audio.play().catch(() => {});
+    audio
+      .play()
+      .then(() => {
+        state.isTransitioning = false;
+      })
+      .catch(() => {
+        state.isTransitioning = false;
+      });
     return;
   }
 
   const nextIdx = getNextQueueIndex(autoTriggered);
   if (nextIdx < 0) {
+    state.isTransitioning = false;
     state.isPlaying = false;
     updatePlayPauseIcons();
     return;
   }
 
+  state.isTransitioning = true;
   state.queueIndex = nextIdx;
   const nextTrackId = state.queue[nextIdx];
   const track = getTrackById(nextTrackId);
-  if (!track) return;
+  if (!track) {
+    state.isTransitioning = false;
+    return;
+  }
 
   const cached = touchUrlCache(nextTrackId);
   if (cached && cached.url) {
@@ -678,10 +720,14 @@ function playPrev() {
     audio.currentTime = 0;
     return;
   }
+  state.isTransitioning = true;
   state.queueIndex = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
   const prevTrackId = state.queue[state.queueIndex];
   const track = getTrackById(prevTrackId);
-  if (!track) return;
+  if (!track) {
+    state.isTransitioning = false;
+    return;
+  }
 
   const cached = touchUrlCache(prevTrackId);
   if (cached && cached.url) {
@@ -705,8 +751,14 @@ function updateMediaSession(track) {
     artwork,
   });
 
-  navigator.mediaSession.setActionHandler('play', () => audio.play().catch(() => {}));
-  navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+  navigator.mediaSession.setActionHandler('play', () => {
+    state.isTransitioning = false;
+    audio.play().catch(() => {});
+  });
+  navigator.mediaSession.setActionHandler('pause', () => {
+    state.isTransitioning = false;
+    audio.pause();
+  });
   navigator.mediaSession.setActionHandler('previoustrack', () => playPrev());
   navigator.mediaSession.setActionHandler('nexttrack', () => playNext(false));
   navigator.mediaSession.setActionHandler('seekto', (details) => {
@@ -815,7 +867,7 @@ function renderTrackHighlightStates() {
 }
 
 /* =========================================================
-   5.5. Built-in Version & Audio Diagnostic Card (v6)
+   5.5. Built-in Version & Audio Diagnostic Card (v7)
 ========================================================= */
 function mountAudioDiagnosticCard() {
   const manageView = document.getElementById('view-manage');
@@ -825,9 +877,9 @@ function mountAudioDiagnosticCard() {
   card.id = 'audio-diag-card';
   card.className = 'ios-card';
   card.innerHTML = `
-    <div class="card-badge">アプリ状態（v6）</div>
+    <div class="card-badge">アプリ状態（v7）</div>
     <h3 class="migration-title">音声エンジン診断</h3>
-    <p class="migration-desc">v6（プレイリスト並び替え・同期再生・先読みキャッシュ対応）で動作中です。</p>
+    <p class="migration-desc">v7（ロック画面連続再生・5曲先読み・プレイリスト並び替え対応）で動作中です。</p>
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button class="secondary-action-btn full-width" id="btn-diag-beep">テスト音（ピッ）を鳴らす</button>
       <button class="secondary-action-btn full-width" id="btn-diag-native">選択中の曲を標準プレイヤーで確認</button>
@@ -878,7 +930,9 @@ function mountAudioDiagnosticCard() {
       return;
     }
 
-    out.textContent = `曲: ${track.title} / 形式: ${state.currentMime || '不明'} / キャッシュ数: ${urlCache.size} / 音量: ${Math.round(audio.volume * 100)}% / readyState: ${audio.readyState}`;
+    const nextIdx = getNextQueueIndex(true);
+    const nextReady = nextIdx >= 0 && urlCache.has(state.queue[nextIdx]) ? 'OK' : '未準備';
+    out.textContent = `曲: ${track.title} / キュー: ${state.queueIndex + 1}/${state.queue.length} / 次曲先読み: ${nextReady}（計${urlCache.size}曲） / リピート: ${state.repeatMode}`;
     wrap.innerHTML = '';
     const testEl = document.createElement('audio');
     testEl.controls = true;
@@ -926,7 +980,7 @@ async function handleImportAudioFiles(files) {
   }
 
   renderAll();
-  warmInitialTracks(state.tracks.map((t) => t.id), 4);
+  warmInitialTracks(state.tracks.map((t) => t.id), 5);
   showToast(`${added}曲をライブラリに追加しました`);
 }
 
@@ -1209,7 +1263,7 @@ async function handleBulkRelinkFiles(files) {
 
   await reloadStateFromDB();
   renderAll();
-  warmInitialTracks(state.tracks.map((t) => t.id), 4);
+  warmInitialTracks(state.tracks.map((t) => t.id), 5);
 
   const remaining = state.tracks.filter((t) => t.hasAudio === false).length;
   const doneTotal = totalTargets - remaining;
@@ -1481,7 +1535,7 @@ function renderPlaylistDetail(pl) {
   emptyEl.classList.toggle('hidden', validTracks.length > 0);
 
   const ids = validTracks.map((t) => t.id);
-  warmInitialTracks(ids, 2);
+  warmInitialTracks(ids, 4);
 
   validTracks.forEach((track) => {
     const row = createTrackRowElement(track, ids, {
@@ -2059,6 +2113,7 @@ async function deleteTrackCompletely(trackId) {
   state.queue = state.queue.filter((id) => id !== trackId);
 
   if (state.currentTrackId === trackId) {
+    state.isTransitioning = false;
     audio.pause();
     state.isPlaying = false;
     state.currentTrackId = null;
@@ -2216,6 +2271,12 @@ function bindEvents() {
   mainScroll.addEventListener('scroll', () => {
     topNav.classList.toggle('scrolled', mainScroll.scrollTop > 36);
   }, { passive: true });
+
+  document.addEventListener('visibilitychange', () => {
+    if (state.isPlaying) {
+      preloadNeighbors();
+    }
+  });
 
   document.querySelectorAll('.tab-item').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -2392,19 +2453,31 @@ function bindEvents() {
 
   // Audio Engine Events
   audio.addEventListener('playing', () => {
+    state.isTransitioning = false;
     state.isPlaying = true;
     updatePlayPauseIcons();
     updatePositionState();
     preloadNeighbors();
   });
+  audio.addEventListener('canplay', () => {
+    if (state.isTransitioning && audio.paused) {
+      audio.play().catch(() => {});
+    }
+  });
+  audio.addEventListener('durationchange', updatePositionState);
   audio.addEventListener('pause', () => {
+    // Keep iOS background audio session alive during track-end / track-switch
+    if (state.isTransitioning || audio.ended) return;
     state.isPlaying = false;
     updatePlayPauseIcons();
   });
   audio.addEventListener('ended', () => {
+    if (Date.now() - state.lastAutoAdvanceAt < 1500) return;
+    state.lastAutoAdvanceAt = Date.now();
     playNext(true);
   });
   audio.addEventListener('error', () => {
+    state.isTransitioning = false;
     if (!state.currentTrackId) return;
     const code = audio.error ? audio.error.code : 0;
     showToast(`音声の読み込みに失敗しました（コード: ${code}）`, 4000);
@@ -2417,6 +2490,23 @@ function bindEvents() {
       document.getElementById('fp-seek-fill').style.width = `${(cur / dur) * 100}%`;
       document.getElementById('fp-time-current').textContent = formatTime(cur);
       document.getElementById('fp-time-remaining').textContent = `-${formatTime(Math.max(0, dur - cur))}`;
+
+      // Pre-end handoff while screen is locked / in background so iOS never suspends the session
+      if (
+        document.hidden &&
+        !state.isTransitioning &&
+        state.isPlaying &&
+        state.repeatMode !== 'one' &&
+        dur > 3 &&
+        dur - cur <= 0.45 &&
+        Date.now() - state.lastAutoAdvanceAt > 1500
+      ) {
+        const nextIdx = getNextQueueIndex(true);
+        if (nextIdx >= 0 && urlCache.has(state.queue[nextIdx])) {
+          state.lastAutoAdvanceAt = Date.now();
+          playNext(true);
+        }
+      }
     }
   });
 }
@@ -2430,7 +2520,7 @@ async function initApp() {
   setupFullPlayerGestures();
   mountAudioDiagnosticCard();
   renderAll();
-  warmInitialTracks(state.tracks.map((t) => t.id), 4);
+  warmInitialTracks(state.tracks.map((t) => t.id), 5);
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
