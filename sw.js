@@ -1,4 +1,4 @@
-const CACHE_NAME = 'apple-music-local-pwa-v2';
+const CACHE_NAME = 'apple-music-local-pwa-v3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -35,10 +35,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
 
-  // アプリ本体はオンライン時に最新を取得してキャッシュを上書き、オフライン時はキャッシュを使用
   if (url.origin === self.location.origin) {
+    const networkFetch =
+      event.request.mode === 'navigate'
+        ? fetch(event.request)
+        : fetch(event.request.url, { cache: 'no-cache' });
+
     event.respondWith(
-      fetch(event.request, { cache: 'no-cache' })
+      networkFetch
         .then((response) => {
           if (response && response.status === 200) {
             const clone = response.clone();
@@ -59,7 +63,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 外部ライブラリ（jsmediatags等）はキャッシュ優先で高速読み込み
   event.respondWith(
     caches.match(event.request).then((cached) => {
       if (cached) return cached;
