@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v4: Clean Playback Engine + Preload + Audio Diagnostics)
+   (v5: Synchronous Tap Playback + URL LRU Cache + Clean Audio)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -8,6 +8,7 @@ const DB_VERSION = 1;
 const STORE_TRACKS = 'tracks';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_PLAYLISTS = 'playlists';
+const MAX_URL_CACHE = 15;
 
 const state = {
   tracks: [],
@@ -26,12 +27,6 @@ const state = {
   currentObjectUrl: null,
   currentMime: '',
 
-  // Background Preload Cache
-  preloadedTrackId: null,
-  preloadedObjectUrl: null,
-  preloadedMime: '',
-  preloadingTrackId: null,
-
   // UI & Relink
   singleRelinkTargetId: null,
   imagePickerCallback: null,
@@ -40,7 +35,11 @@ const state = {
 };
 
 let db = null;
-const audio = document.getElementById('audio-engine');
+let audio = null;
+
+// In-memory Blob URL LRU cache for instant synchronous iOS playback
+const urlCache = new Map();   // trackId -> { url, mime }
+const urlPending = new Map(); // trackId -> Promise
 
 /* =========================================================
    1. IndexedDB Persistence Layer
@@ -372,8 +371,26 @@ function updateDynamicMeshColors(artworkDataUrl) {
 }
 
 /* =========================================================
-   5. Clean Playback Engine, Preloader & Media Session
+   5. Clean Audio Element, URL LRU Cache & Synchronous Playback
 ========================================================= */
+function createCleanAudioElement() {
+  const existing = document.getElementById('audio-engine');
+  const el = document.createElement('audio');
+  el.id = 'audio-engine';
+  el.preload = 'auto';
+  el.playsInline = true;
+  el.setAttribute('playsinline', '');
+  el.setAttribute('webkit-playsinline', '');
+  el.style.cssText =
+    'position:fixed;bottom:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;';
+  if (existing && existing.parentNode) {
+    existing.parentNode.replaceChild(el, existing);
+  } else {
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
 function getTrackById(id) {
   return state.tracks.find((t) => t.id === id) || null;
 }
@@ -383,16 +400,6 @@ function getPlayableTracks(trackIds) {
     const t = getTrackById(id);
     return t && t.hasAudio !== false;
   });
-}
-
-function clearPreloadedNext() {
-  if (state.preloadedObjectUrl && state.preloadedObjectUrl !== state.currentObjectUrl) {
-    URL.revokeObjectURL(state.preloadedObjectUrl);
-  }
-  state.preloadedTrackId = null;
-  state.preloadedObjectUrl = null;
-  state.preloadedMime = '';
-  state.preloadingTrackId = null;
 }
 
 function getNextQueueIndex(autoTriggered = false) {
@@ -407,59 +414,132 @@ function getNextQueueIndex(autoTriggered = false) {
   return nextIdx;
 }
 
-async function preloadNextTrack() {
-  if (!state.queue.length) {
-    clearPreloadedNext();
-    return;
-  }
+function touchUrlCache(trackId) {
+  if (!urlCache.has(trackId)) return null;
+  const entry = urlCache.get(trackId);
+  urlCache.delete(trackId);
+  urlCache.set(trackId, entry);
+  return entry;
+}
+
+function evictUrlCacheIfNeeded() {
+  if (urlCache.size <= MAX_URL_CACHE) return;
   const nextIdx = getNextQueueIndex(false);
-  if (nextIdx < 0) return;
+  const nextId = nextIdx >= 0 ? state.queue[nextIdx] : null;
+  const prevIdx = state.queue.length
+    ? (state.queueIndex - 1 + state.queue.length) % state.queue.length
+    : -1;
+  const prevId = prevIdx >= 0 ? state.queue[prevIdx] : null;
 
-  const nextTrackId = state.queue[nextIdx];
-  if (
-    !nextTrackId ||
-    nextTrackId === state.preloadedTrackId ||
-    nextTrackId === state.preloadingTrackId
-  ) {
-    return;
-  }
-
-  if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
-    state.preloadedTrackId = nextTrackId;
-    state.preloadedObjectUrl = state.currentObjectUrl;
-    state.preloadedMime = state.currentMime;
-    return;
-  }
-
-  const nextTrack = getTrackById(nextTrackId);
-  if (!nextTrack || nextTrack.hasAudio === false) return;
-
-  state.preloadingTrackId = nextTrackId;
-  try {
-    const record = await dbGet(STORE_AUDIO, nextTrackId);
-    const resolved = await resolveAudioUrl(record, nextTrack);
-    if (!resolved.url) {
-      state.preloadingTrackId = null;
-      return;
-    }
-
-    const latestNextIdx = getNextQueueIndex(false);
-    if (state.queue[latestNextIdx] !== nextTrackId) {
-      URL.revokeObjectURL(resolved.url);
-      state.preloadingTrackId = null;
-      return;
-    }
-
-    clearPreloadedNext();
-    state.preloadedTrackId = nextTrackId;
-    state.preloadedObjectUrl = resolved.url;
-    state.preloadedMime = resolved.mime;
-  } catch {
-    state.preloadingTrackId = null;
+  for (const [id, entry] of urlCache.entries()) {
+    if (urlCache.size <= MAX_URL_CACHE) break;
+    if (id === state.currentTrackId || id === nextId || id === prevId) continue;
+    URL.revokeObjectURL(entry.url);
+    urlCache.delete(id);
   }
 }
 
-async function playTrackFromList(trackId, listIds, forceShuffle = false) {
+function removeFromUrlCache(trackId) {
+  const entry = urlCache.get(trackId);
+  if (entry) {
+    URL.revokeObjectURL(entry.url);
+    urlCache.delete(trackId);
+  }
+}
+
+function warmTrackUrl(trackId) {
+  if (!trackId) return Promise.resolve(null);
+  const cached = touchUrlCache(trackId);
+  if (cached) return Promise.resolve(cached);
+  if (urlPending.has(trackId)) return urlPending.get(trackId);
+
+  const track = getTrackById(trackId);
+  if (!track || track.hasAudio === false) return Promise.resolve(null);
+
+  const task = (async () => {
+    try {
+      const record = await dbGet(STORE_AUDIO, trackId);
+      const resolved = await resolveAudioUrl(record, track);
+      if (!resolved.url) {
+        return { url: null, mime: '', reason: resolved.reason };
+      }
+      const entry = { url: resolved.url, mime: resolved.mime };
+      urlCache.set(trackId, entry);
+      evictUrlCacheIfNeeded();
+      return entry;
+    } catch {
+      return null;
+    } finally {
+      urlPending.delete(trackId);
+    }
+  })();
+
+  urlPending.set(trackId, task);
+  return task;
+}
+
+function warmInitialTracks(listIds, count = 4) {
+  const playable = getPlayableTracks(listIds).slice(0, count);
+  playable.forEach((id) => warmTrackUrl(id));
+}
+
+function preloadNeighbors() {
+  if (!state.queue.length) return;
+  const nextIdx = getNextQueueIndex(false);
+  if (nextIdx >= 0) {
+    warmTrackUrl(state.queue[nextIdx]);
+  }
+  if (state.queue.length > 1) {
+    const prevIdx = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
+    warmTrackUrl(state.queue[prevIdx]);
+  }
+}
+
+function startPlaybackWithEntrySync(track, entry) {
+  state.currentObjectUrl = entry.url;
+  state.currentMime = entry.mime;
+  state.currentTrackId = track.id;
+
+  audio.muted = false;
+  audio.volume = 1;
+  audio.loop = state.repeatMode === 'one';
+
+  if (audio.src !== entry.url) {
+    audio.src = entry.url;
+  } else {
+    audio.currentTime = 0;
+  }
+
+  // Call play() synchronously inside the tap / ended event stack!
+  const playPromise = audio.play();
+
+  updatePlayerVisuals(track);
+  renderTrackHighlightStates();
+
+  if (playPromise && typeof playPromise.then === 'function') {
+    playPromise
+      .then(() => {
+        state.isPlaying = true;
+        updatePlayPauseIcons();
+        updateMediaSession(track);
+        preloadNeighbors();
+      })
+      .catch((err) => {
+        state.isPlaying = false;
+        updatePlayPauseIcons();
+        if (err && err.name !== 'AbortError') {
+          showToast('もう一度再生ボタンを押してください', 2600);
+        }
+      });
+  } else {
+    state.isPlaying = true;
+    updatePlayPauseIcons();
+    updateMediaSession(track);
+    preloadNeighbors();
+  }
+}
+
+function playTrackFromList(trackId, listIds, forceShuffle = false) {
   const playable = getPlayableTracks(listIds);
   if (!playable.length) {
     showToast('再生可能な音声ファイルがありません');
@@ -475,8 +555,20 @@ async function playTrackFromList(trackId, listIds, forceShuffle = false) {
   const idx = trackId ? ordered.indexOf(trackId) : 0;
   state.queue = ordered;
   state.queueIndex = idx >= 0 ? idx : 0;
-  clearPreloadedNext();
-  await loadAndPlayCurrent();
+
+  const targetId = state.queue[state.queueIndex];
+  const track = getTrackById(targetId);
+  if (!track) return;
+
+  // Fast 100% synchronous path when already warmed in memory
+  const cached = touchUrlCache(targetId);
+  if (cached && cached.url) {
+    startPlaybackWithEntrySync(track, cached);
+    return;
+  }
+
+  // Fallback async path if tapped before warming completed
+  loadAndPlayCurrentAsync();
 }
 
 function shuffleArray(arr, firstItem = null) {
@@ -488,7 +580,7 @@ function shuffleArray(arr, firstItem = null) {
   return firstItem && arr.includes(firstItem) ? [firstItem, ...copy] : copy;
 }
 
-async function loadAndPlayCurrent() {
+async function loadAndPlayCurrentAsync() {
   const trackId = state.queue[state.queueIndex];
   const track = getTrackById(trackId);
   if (!track) return;
@@ -498,14 +590,12 @@ async function loadAndPlayCurrent() {
     return;
   }
 
-  const record = await dbGet(STORE_AUDIO, track.id);
-  const resolved = await resolveAudioUrl(record, track);
-
-  if (!resolved.url) {
+  const result = await warmTrackUrl(track.id);
+  if (!result || !result.url) {
     track.hasAudio = false;
     await dbPut(STORE_TRACKS, track);
     renderAll();
-    if (resolved.reason === 'PURGED') {
+    if (result && result.reason === 'PURGED') {
       showToast(
         '仮保存の音声が切れました。「管理・移行」のStep 2から選び直すと永久保存されます',
         5000
@@ -516,36 +606,9 @@ async function loadAndPlayCurrent() {
     return;
   }
 
-  const oldUrl = state.currentObjectUrl;
-  state.currentObjectUrl = resolved.url;
-  state.currentMime = resolved.mime;
-  state.currentTrackId = track.id;
-
-  audio.muted = false;
-  audio.volume = 1;
-  audio.loop = state.repeatMode === 'one';
-  audio.src = state.currentObjectUrl;
-
-  updatePlayerVisuals(track);
-  updateMediaSession(track);
-  renderTrackHighlightStates();
-
-  try {
-    await audio.play();
-    state.isPlaying = true;
-  } catch (err) {
-    state.isPlaying = false;
-    if (err && err.name !== 'AbortError') {
-      showToast(`再生できませんでした（${err.name}）。もう一度再生ボタンを押してください`, 3800);
-    }
-  }
-  updatePlayPauseIcons();
-
-  if (oldUrl && oldUrl !== state.currentObjectUrl && oldUrl !== state.preloadedObjectUrl) {
-    setTimeout(() => URL.revokeObjectURL(oldUrl), 2000);
-  }
-
-  preloadNextTrack();
+  // Ensure another track wasn't selected while awaiting
+  if (state.queue[state.queueIndex] !== track.id) return;
+  startPlaybackWithEntrySync(track, result);
 }
 
 function togglePlayPause() {
@@ -557,17 +620,23 @@ function togglePlayPause() {
   audio.muted = false;
   audio.volume = 1;
   if (audio.paused) {
-    audio.play().catch((err) => {
-      if (err && err.name !== 'AbortError') {
-        showToast(`再生エラー: ${err.name}`);
-      }
-    });
+    const track = getTrackById(state.currentTrackId);
+    audio
+      .play()
+      .then(() => {
+        if (track) updateMediaSession(track);
+      })
+      .catch((err) => {
+        if (err && err.name !== 'AbortError') {
+          showToast(`再生エラー: ${err.name}`);
+        }
+      });
   } else {
     audio.pause();
   }
 }
 
-// Synchronous next-track switch using preloaded ObjectURL for iOS background playback
+// Synchronous next-track switch for iOS background playback
 function playNext(autoTriggered = false) {
   if (!state.queue.length) return;
 
@@ -587,62 +656,35 @@ function playNext(autoTriggered = false) {
   state.queueIndex = nextIdx;
   const nextTrackId = state.queue[nextIdx];
   const track = getTrackById(nextTrackId);
+  if (!track) return;
 
-  if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
-    audio.currentTime = 0;
-    audio.play().catch(() => {});
+  const cached = touchUrlCache(nextTrackId);
+  if (cached && cached.url) {
+    startPlaybackWithEntrySync(track, cached);
     return;
   }
 
-  if (track && state.preloadedTrackId === nextTrackId && state.preloadedObjectUrl) {
-    const oldUrl = state.currentObjectUrl;
-    state.currentObjectUrl = state.preloadedObjectUrl;
-    state.currentMime = state.preloadedMime;
-    state.currentTrackId = nextTrackId;
-    state.preloadedTrackId = null;
-    state.preloadedObjectUrl = null;
-    state.preloadedMime = '';
-    state.preloadingTrackId = null;
-
-    audio.muted = false;
-    audio.volume = 1;
-    audio.loop = state.repeatMode === 'one';
-    audio.src = state.currentObjectUrl;
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch((err) => {
-        if (err && err.name !== 'AbortError') {
-          showToast(`次の曲の再生エラー: ${err.name}`);
-        }
-      });
-    }
-
-    state.isPlaying = true;
-    updatePlayerVisuals(track);
-    updateMediaSession(track);
-    updatePlayPauseIcons();
-    renderTrackHighlightStates();
-
-    if (oldUrl && oldUrl !== state.currentObjectUrl) {
-      setTimeout(() => URL.revokeObjectURL(oldUrl), 2000);
-    }
-
-    preloadNextTrack();
-    return;
-  }
-
-  loadAndPlayCurrent();
+  loadAndPlayCurrentAsync();
 }
 
-async function playPrev() {
+function playPrev() {
   if (!state.queue.length) return;
   if (audio.currentTime > 3) {
     audio.currentTime = 0;
     return;
   }
   state.queueIndex = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
-  clearPreloadedNext();
-  await loadAndPlayCurrent();
+  const prevTrackId = state.queue[state.queueIndex];
+  const track = getTrackById(prevTrackId);
+  if (!track) return;
+
+  const cached = touchUrlCache(prevTrackId);
+  if (cached && cached.url) {
+    startPlaybackWithEntrySync(track, cached);
+    return;
+  }
+
+  loadAndPlayCurrentAsync();
 }
 
 function updateMediaSession(track) {
@@ -672,6 +714,7 @@ function updateMediaSession(track) {
 
 function updatePositionState() {
   if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
+  if (!audio || audio.paused) return;
   if (Number.isFinite(audio.duration) && audio.duration > 0) {
     try {
       navigator.mediaSession.setPositionState({
@@ -767,7 +810,7 @@ function renderTrackHighlightStates() {
 }
 
 /* =========================================================
-   5.5. Built-in Audio Diagnostic Card (in Manage Tab)
+   5.5. Built-in Version & Audio Diagnostic Card (v5)
 ========================================================= */
 function mountAudioDiagnosticCard() {
   const manageView = document.getElementById('view-manage');
@@ -777,9 +820,9 @@ function mountAudioDiagnosticCard() {
   card.id = 'audio-diag-card';
   card.className = 'ios-card';
   card.innerHTML = `
-    <div class="card-badge">音声チェック（v4）</div>
-    <h3 class="migration-title">音が出ないときの診断テスト</h3>
-    <p class="migration-desc">下の2つのボタンで、ブラウザ自体から音が出るか・音声ファイルに問題がないかをすぐ確認できます。</p>
+    <div class="card-badge">アプリ状態（v5）</div>
+    <h3 class="migration-title">音声エンジン診断</h3>
+    <p class="migration-desc">v5（同期再生・先読みキャッシュ対応）で動作中です。音が出ない場合は下のボタンで確認できます。</p>
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button class="secondary-action-btn full-width" id="btn-diag-beep">テスト音（ピッ）を鳴らす</button>
       <button class="secondary-action-btn full-width" id="btn-diag-native">選択中の曲を標準プレイヤーで確認</button>
@@ -811,7 +854,7 @@ function mountAudioDiagnosticCard() {
       gain.connect(ctx.destination);
       osc.start();
       osc.stop(ctx.currentTime + 0.45);
-      out.textContent = `テスト音（440Hz）を再生しました（AudioContext: ${ctx.state}）。「ピー」と聞こえましたか？`;
+      out.textContent = `テスト音（440Hz）を再生しました（AudioContext: ${ctx.state}）`;
     } catch (e) {
       out.textContent = `テスト音エラー: ${e.message}`;
     }
@@ -830,7 +873,7 @@ function mountAudioDiagnosticCard() {
       return;
     }
 
-    out.textContent = `曲: ${track.title} / 形式: ${state.currentMime || '不明'} / 容量: ${formatBytes(track.fileSize)} / 音量: ${Math.round(audio.volume * 100)}% / ミュート: ${audio.muted} / readyState: ${audio.readyState}`;
+    out.textContent = `曲: ${track.title} / 形式: ${state.currentMime || '不明'} / キャッシュ数: ${urlCache.size} / 音量: ${Math.round(audio.volume * 100)}% / readyState: ${audio.readyState}`;
     wrap.innerHTML = '';
     const testEl = document.createElement('audio');
     testEl.controls = true;
@@ -878,6 +921,7 @@ async function handleImportAudioFiles(files) {
   }
 
   renderAll();
+  warmInitialTracks(state.tracks.map((t) => t.id), 4);
   showToast(`${added}曲をライブラリに追加しました`);
 }
 
@@ -1143,6 +1187,7 @@ async function handleBulkRelinkFiles(files) {
       candidate.duration = duration;
       await dbPut(STORE_AUDIO, audioRecord);
       await dbPut(STORE_TRACKS, candidate);
+      removeFromUrlCache(candidate.id);
       unmatchedTracks.delete(candidate.id);
       matchedCount++;
     }
@@ -1156,6 +1201,7 @@ async function handleBulkRelinkFiles(files) {
 
   await reloadStateFromDB();
   renderAll();
+  warmInitialTracks(state.tracks.map((t) => t.id), 4);
 
   const remaining = state.tracks.filter((t) => t.hasAudio === false).length;
   const doneTotal = totalTargets - remaining;
@@ -1187,6 +1233,7 @@ async function handleSingleRelinkFile(file) {
   track.duration = duration;
   await dbPut(STORE_AUDIO, audioRecord);
   await dbPut(STORE_TRACKS, track);
+  removeFromUrlCache(track.id);
 
   await reloadStateFromDB();
   renderAll();
@@ -1241,6 +1288,8 @@ function renderLibraryView() {
       <div class="album-card-title">${escapeHtml(track.title)}</div>
       <div class="album-card-sub">${escapeHtml(track.artist)}</div>
     `;
+    btn.addEventListener('touchstart', () => warmTrackUrl(track.id), { passive: true });
+    btn.addEventListener('pointerdown', () => warmTrackUrl(track.id), { passive: true });
     btn.addEventListener('click', () => playTrackFromList(track.id, allIds));
     recentGrid.appendChild(btn);
   });
@@ -1288,6 +1337,11 @@ function createTrackRowElement(track, listIds, { editMode = false, onRemoveFromP
   `;
 
   if (!editMode) {
+    // Pre-warm audio URL the instant the user touches the row
+    const warm = () => warmTrackUrl(track.id);
+    li.addEventListener('touchstart', warm, { passive: true });
+    li.addEventListener('pointerdown', warm, { passive: true });
+
     li.querySelector('.track-art').addEventListener('click', () => playTrackFromList(track.id, listIds));
     li.querySelector('.track-meta').addEventListener('click', () => playTrackFromList(track.id, listIds));
     li.querySelector('.track-more-btn').addEventListener('click', (e) => {
@@ -1387,6 +1441,8 @@ function renderPlaylistDetail(pl) {
   emptyEl.classList.toggle('hidden', validTracks.length > 0);
 
   const ids = validTracks.map((t) => t.id);
+  warmInitialTracks(ids, 2);
+
   validTracks.forEach((track) => {
     const row = createTrackRowElement(track, ids, {
       editMode: isEdit,
@@ -1848,11 +1904,8 @@ function openAddSongsToPlaylistModal(pl) {
 async function deleteTrackCompletely(trackId) {
   await dbDelete(STORE_TRACKS, trackId);
   await dbDelete(STORE_AUDIO, trackId);
+  removeFromUrlCache(trackId);
   state.tracks = state.tracks.filter((t) => t.id !== trackId);
-
-  if (state.preloadedTrackId === trackId) {
-    clearPreloadedNext();
-  }
 
   for (const pl of state.playlists) {
     if (pl.trackIds.includes(trackId)) {
@@ -1867,10 +1920,11 @@ async function deleteTrackCompletely(trackId) {
     audio.pause();
     state.isPlaying = false;
     state.currentTrackId = null;
+    state.currentObjectUrl = null;
     document.getElementById('mini-player').classList.add('hidden');
     closeFullPlayer();
   } else {
-    preloadNextTrack();
+    preloadNeighbors();
   }
 
   renderAll();
@@ -2153,8 +2207,7 @@ function bindEvents() {
     if (state.shuffle && state.queue.length > 1) {
       state.queue = shuffleArray(state.queue, state.currentTrackId);
       state.queueIndex = 0;
-      clearPreloadedNext();
-      preloadNextTrack();
+      preloadNeighbors();
     }
     updatePlayPauseIcons();
     showToast(state.shuffle ? 'シャッフル：オン' : 'シャッフル：オフ', 1500);
@@ -2165,7 +2218,7 @@ function bindEvents() {
     state.repeatMode = order[(order.indexOf(state.repeatMode) + 1) % order.length];
     audio.loop = state.repeatMode === 'one';
     updatePlayPauseIcons();
-    preloadNextTrack();
+    preloadNeighbors();
     const labels = { off: 'リピート：オフ', all: '全曲リピート', one: '1曲リピート' };
     showToast(labels[state.repeatMode], 1500);
   });
@@ -2188,16 +2241,15 @@ function bindEvents() {
   });
 
   // Audio Engine Events
-  audio.addEventListener('play', () => {
+  audio.addEventListener('playing', () => {
     state.isPlaying = true;
     updatePlayPauseIcons();
     updatePositionState();
-    preloadNextTrack();
+    preloadNeighbors();
   });
   audio.addEventListener('pause', () => {
     state.isPlaying = false;
     updatePlayPauseIcons();
-    updatePositionState();
   });
   audio.addEventListener('ended', () => {
     playNext(true);
@@ -2217,17 +2269,18 @@ function bindEvents() {
       document.getElementById('fp-time-remaining').textContent = `-${formatTime(Math.max(0, dur - cur))}`;
     }
   });
-  audio.addEventListener('loadedmetadata', updatePositionState);
 }
 
 async function initApp() {
   generateAppleTouchIcon();
+  audio = createCleanAudioElement();
   db = await openDB();
   await reloadStateFromDB();
   bindEvents();
   setupFullPlayerGestures();
   mountAudioDiagnosticCard();
   renderAll();
+  warmInitialTracks(state.tracks.map((t) => t.id), 4);
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
