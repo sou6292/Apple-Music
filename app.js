@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v3: iOS Permanent Binary Storage + Audio Unlock + Preload)
+   (v4: Clean Playback Engine + Preload + Audio Diagnostics)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -8,9 +8,6 @@ const DB_VERSION = 1;
 const STORE_TRACKS = 'tracks';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_PLAYLISTS = 'playlists';
-
-const SILENT_WAV =
-  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 const state = {
   tracks: [],
@@ -27,12 +24,12 @@ const state = {
   shuffle: false,
   repeatMode: 'off', // 'off' | 'all' | 'one'
   currentObjectUrl: null,
-  audioUnlocked: false,
-  isUnlocking: false,
+  currentMime: '',
 
   // Background Preload Cache
   preloadedTrackId: null,
   preloadedObjectUrl: null,
+  preloadedMime: '',
   preloadingTrackId: null,
 
   // UI & Relink
@@ -142,9 +139,7 @@ function normalizeText(str) {
 }
 
 function guessAudioMimeType(fileName, fallbackType) {
-  if (fallbackType && fallbackType.startsWith('audio/') && fallbackType !== 'audio/x-m4a') {
-    return fallbackType;
-  }
+  if (fallbackType) return fallbackType;
   const ext = (fileName || '').split('.').pop().toLowerCase();
   const map = {
     mp3: 'audio/mpeg',
@@ -166,24 +161,22 @@ async function fileToPermanentAudioRecord(id, file) {
 }
 
 async function resolveAudioUrl(record, track) {
-  if (!record) return { url: null, reason: 'MISSING' };
+  if (!record) return { url: null, mime: '', reason: 'MISSING' };
   const mime = guessAudioMimeType(
     track.fileName,
     record.type || (record.blob && record.blob.type)
   );
 
-  // Permanent ArrayBuffer storage (survives iOS PWA force-quit)
   if (record.buffer && record.buffer.byteLength > 0) {
     const blob = new Blob([record.buffer], { type: mime });
-    return { url: URL.createObjectURL(blob), reason: null };
+    return { url: URL.createObjectURL(blob), mime, reason: null };
   }
 
-  // Legacy Blob/File record -> read bytes and auto-upgrade to permanent storage
   if (record.blob) {
     try {
       const buf = await record.blob.arrayBuffer();
       if (!buf || buf.byteLength === 0) {
-        return { url: null, reason: 'PURGED' };
+        return { url: null, mime: '', reason: 'PURGED' };
       }
       await dbPut(STORE_AUDIO, {
         id: track.id,
@@ -192,13 +185,13 @@ async function resolveAudioUrl(record, track) {
         size: buf.byteLength,
       });
       const blob = new Blob([buf], { type: mime });
-      return { url: URL.createObjectURL(blob), reason: null };
+      return { url: URL.createObjectURL(blob), mime, reason: null };
     } catch {
-      return { url: null, reason: 'PURGED' };
+      return { url: null, mime: '', reason: 'PURGED' };
     }
   }
 
-  return { url: null, reason: 'MISSING' };
+  return { url: null, mime: '', reason: 'MISSING' };
 }
 
 function showToast(msg, duration = 3000) {
@@ -379,31 +372,8 @@ function updateDynamicMeshColors(artworkDataUrl) {
 }
 
 /* =========================================================
-   5. Playback Engine, iOS Unlock, Preloader & Media Session
+   5. Clean Playback Engine, Preloader & Media Session
 ========================================================= */
-function unlockAudioForIOS() {
-  if (state.audioUnlocked) return;
-  state.audioUnlocked = true;
-  state.isUnlocking = true;
-  audio.muted = false;
-  audio.volume = 1;
-  audio.src = SILENT_WAV;
-  const p = audio.play();
-  if (p && typeof p.then === 'function') {
-    p.then(() => {
-      if (state.isUnlocking) {
-        audio.pause();
-        state.isUnlocking = false;
-      }
-    }).catch(() => {
-      state.isUnlocking = false;
-      state.audioUnlocked = false;
-    });
-  } else {
-    state.isUnlocking = false;
-  }
-}
-
 function getTrackById(id) {
   return state.tracks.find((t) => t.id === id) || null;
 }
@@ -421,6 +391,7 @@ function clearPreloadedNext() {
   }
   state.preloadedTrackId = null;
   state.preloadedObjectUrl = null;
+  state.preloadedMime = '';
   state.preloadingTrackId = null;
 }
 
@@ -456,6 +427,7 @@ async function preloadNextTrack() {
   if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
     state.preloadedTrackId = nextTrackId;
     state.preloadedObjectUrl = state.currentObjectUrl;
+    state.preloadedMime = state.currentMime;
     return;
   }
 
@@ -481,14 +453,13 @@ async function preloadNextTrack() {
     clearPreloadedNext();
     state.preloadedTrackId = nextTrackId;
     state.preloadedObjectUrl = resolved.url;
+    state.preloadedMime = resolved.mime;
   } catch {
     state.preloadingTrackId = null;
   }
 }
 
 async function playTrackFromList(trackId, listIds, forceShuffle = false) {
-  unlockAudioForIOS();
-
   const playable = getPlayableTracks(listIds);
   if (!playable.length) {
     showToast('再生可能な音声ファイルがありません');
@@ -536,8 +507,8 @@ async function loadAndPlayCurrent() {
     renderAll();
     if (resolved.reason === 'PURGED') {
       showToast(
-        'iPhoneの再起動で仮保存の音声が切れました。「管理・移行」のStep 2から選び直すと永久保存されます',
-        5500
+        '仮保存の音声が切れました。「管理・移行」のStep 2から選び直すと永久保存されます',
+        5000
       );
     } else {
       showToast('音声データが見つかりません。「管理・移行」から復元してください', 4000);
@@ -547,14 +518,13 @@ async function loadAndPlayCurrent() {
 
   const oldUrl = state.currentObjectUrl;
   state.currentObjectUrl = resolved.url;
+  state.currentMime = resolved.mime;
   state.currentTrackId = track.id;
-  state.isUnlocking = false;
 
   audio.muted = false;
   audio.volume = 1;
   audio.loop = state.repeatMode === 'one';
   audio.src = state.currentObjectUrl;
-  audio.load();
 
   updatePlayerVisuals(track);
   updateMediaSession(track);
@@ -572,7 +542,7 @@ async function loadAndPlayCurrent() {
   updatePlayPauseIcons();
 
   if (oldUrl && oldUrl !== state.currentObjectUrl && oldUrl !== state.preloadedObjectUrl) {
-    setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
+    setTimeout(() => URL.revokeObjectURL(oldUrl), 2000);
   }
 
   preloadNextTrack();
@@ -584,7 +554,6 @@ function togglePlayPause() {
     if (allIds.length) playTrackFromList(allIds[0], allIds);
     return;
   }
-  state.isUnlocking = false;
   audio.muted = false;
   audio.volume = 1;
   if (audio.paused) {
@@ -598,9 +567,8 @@ function togglePlayPause() {
   }
 }
 
-// Synchronous next-track switch using preloaded ObjectURL (critical for iOS background playback)
+// Synchronous next-track switch using preloaded ObjectURL for iOS background playback
 function playNext(autoTriggered = false) {
-  if (!autoTriggered) unlockAudioForIOS();
   if (!state.queue.length) return;
 
   if (autoTriggered && state.repeatMode === 'one') {
@@ -629,17 +597,17 @@ function playNext(autoTriggered = false) {
   if (track && state.preloadedTrackId === nextTrackId && state.preloadedObjectUrl) {
     const oldUrl = state.currentObjectUrl;
     state.currentObjectUrl = state.preloadedObjectUrl;
+    state.currentMime = state.preloadedMime;
     state.currentTrackId = nextTrackId;
     state.preloadedTrackId = null;
     state.preloadedObjectUrl = null;
+    state.preloadedMime = '';
     state.preloadingTrackId = null;
-    state.isUnlocking = false;
 
     audio.muted = false;
     audio.volume = 1;
     audio.loop = state.repeatMode === 'one';
     audio.src = state.currentObjectUrl;
-    audio.load();
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch((err) => {
@@ -656,7 +624,7 @@ function playNext(autoTriggered = false) {
     renderTrackHighlightStates();
 
     if (oldUrl && oldUrl !== state.currentObjectUrl) {
-      setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
+      setTimeout(() => URL.revokeObjectURL(oldUrl), 2000);
     }
 
     preloadNextTrack();
@@ -667,7 +635,6 @@ function playNext(autoTriggered = false) {
 }
 
 async function playPrev() {
-  unlockAudioForIOS();
   if (!state.queue.length) return;
   if (audio.currentTime > 3) {
     audio.currentTime = 0;
@@ -796,6 +763,81 @@ function renderTrackHighlightStates() {
       eq.classList.toggle('hidden', !isCurrent);
       eq.classList.toggle('paused', !state.isPlaying);
     }
+  });
+}
+
+/* =========================================================
+   5.5. Built-in Audio Diagnostic Card (in Manage Tab)
+========================================================= */
+function mountAudioDiagnosticCard() {
+  const manageView = document.getElementById('view-manage');
+  if (!manageView || document.getElementById('audio-diag-card')) return;
+
+  const card = document.createElement('div');
+  card.id = 'audio-diag-card';
+  card.className = 'ios-card';
+  card.innerHTML = `
+    <div class="card-badge">音声チェック（v4）</div>
+    <h3 class="migration-title">音が出ないときの診断テスト</h3>
+    <p class="migration-desc">下の2つのボタンで、ブラウザ自体から音が出るか・音声ファイルに問題がないかをすぐ確認できます。</p>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <button class="secondary-action-btn full-width" id="btn-diag-beep">テスト音（ピッ）を鳴らす</button>
+      <button class="secondary-action-btn full-width" id="btn-diag-native">選択中の曲を標準プレイヤーで確認</button>
+    </div>
+    <div id="diag-output" style="margin-top:12px;font-size:12px;color:var(--text-secondary);line-height:1.5;display:none;"></div>
+    <div id="diag-native-wrap" style="margin-top:10px;display:none;"></div>
+  `;
+
+  const storageCard = manageView.querySelector('.storage-card');
+  if (storageCard) {
+    manageView.insertBefore(card, storageCard);
+  } else {
+    manageView.appendChild(card);
+  }
+
+  document.getElementById('btn-diag-beep').addEventListener('click', () => {
+    const out = document.getElementById('diag-output');
+    out.style.display = 'block';
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') ctx.resume();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 440;
+      gain.gain.value = 0.35;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.45);
+      out.textContent = `テスト音（440Hz）を再生しました（AudioContext: ${ctx.state}）。「ピー」と聞こえましたか？`;
+    } catch (e) {
+      out.textContent = `テスト音エラー: ${e.message}`;
+    }
+  });
+
+  document.getElementById('btn-diag-native').addEventListener('click', () => {
+    const out = document.getElementById('diag-output');
+    const wrap = document.getElementById('diag-native-wrap');
+    out.style.display = 'block';
+    wrap.style.display = 'block';
+
+    const track = getTrackById(state.currentTrackId) || state.tracks[0];
+    if (!track || !state.currentObjectUrl) {
+      out.textContent = '先にライブラリから1曲タップしてからこのボタンを押してください。';
+      wrap.innerHTML = '';
+      return;
+    }
+
+    out.textContent = `曲: ${track.title} / 形式: ${state.currentMime || '不明'} / 容量: ${formatBytes(track.fileSize)} / 音量: ${Math.round(audio.volume * 100)}% / ミュート: ${audio.muted} / readyState: ${audio.readyState}`;
+    wrap.innerHTML = '';
+    const testEl = document.createElement('audio');
+    testEl.controls = true;
+    testEl.playsInline = true;
+    testEl.style.width = '100%';
+    testEl.src = state.currentObjectUrl;
+    wrap.appendChild(testEl);
   });
 }
 
@@ -1363,7 +1405,7 @@ function renderPlaylistDetail(pl) {
 }
 
 /* =========================================================
-   10. iOS Handle-Only Touch Reordering (Zero Scroll Conflict)
+   10. iOS Handle-Only Touch Reordering
 ========================================================= */
 function attachTouchReorderHandlers(listEl, playlist) {
   let draggingRow = null;
@@ -2147,29 +2189,26 @@ function bindEvents() {
 
   // Audio Engine Events
   audio.addEventListener('play', () => {
-    if (state.isUnlocking) return;
     state.isPlaying = true;
     updatePlayPauseIcons();
     updatePositionState();
     preloadNextTrack();
   });
   audio.addEventListener('pause', () => {
-    if (state.isUnlocking) return;
     state.isPlaying = false;
     updatePlayPauseIcons();
     updatePositionState();
   });
   audio.addEventListener('ended', () => {
-    if (state.isUnlocking) return;
     playNext(true);
   });
   audio.addEventListener('error', () => {
-    if (state.isUnlocking || !state.currentTrackId) return;
+    if (!state.currentTrackId) return;
     const code = audio.error ? audio.error.code : 0;
     showToast(`音声の読み込みに失敗しました（コード: ${code}）`, 4000);
   });
   audio.addEventListener('timeupdate', () => {
-    if (state.isScrubbing || state.isUnlocking) return;
+    if (state.isScrubbing) return;
     const dur = audio.duration;
     const cur = audio.currentTime || 0;
     if (Number.isFinite(dur) && dur > 0) {
@@ -2178,9 +2217,7 @@ function bindEvents() {
       document.getElementById('fp-time-remaining').textContent = `-${formatTime(Math.max(0, dur - cur))}`;
     }
   });
-  audio.addEventListener('loadedmetadata', () => {
-    if (!state.isUnlocking) updatePositionState();
-  });
+  audio.addEventListener('loadedmetadata', updatePositionState);
 }
 
 async function initApp() {
@@ -2189,6 +2226,7 @@ async function initApp() {
   await reloadStateFromDB();
   bindEvents();
   setupFullPlayerGestures();
+  mountAudioDiagnosticCard();
   renderAll();
 
   if ('serviceWorker' in navigator) {
