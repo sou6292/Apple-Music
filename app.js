@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v5: Synchronous Tap Playback + URL LRU Cache + Clean Audio)
+   (v6: Playlist Overview Reordering + Sync Playback + Cache)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -16,6 +16,7 @@ const state = {
   activeTab: 'library',
   selectedPlaylistId: null,
   playlistEditMode: false,
+  playlistsOverviewEditMode: false,
 
   // Playback
   queue: [],
@@ -98,6 +99,15 @@ function dbDelete(storeName, key) {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+async function persistPlaylistOrder() {
+  await Promise.all(
+    state.playlists.map((pl, idx) => {
+      pl.order = idx;
+      return dbPut(STORE_PLAYLISTS, pl);
+    })
+  );
 }
 
 /* =========================================================
@@ -510,7 +520,6 @@ function startPlaybackWithEntrySync(track, entry) {
     audio.currentTime = 0;
   }
 
-  // Call play() synchronously inside the tap / ended event stack!
   const playPromise = audio.play();
 
   updatePlayerVisuals(track);
@@ -560,14 +569,12 @@ function playTrackFromList(trackId, listIds, forceShuffle = false) {
   const track = getTrackById(targetId);
   if (!track) return;
 
-  // Fast 100% synchronous path when already warmed in memory
   const cached = touchUrlCache(targetId);
   if (cached && cached.url) {
     startPlaybackWithEntrySync(track, cached);
     return;
   }
 
-  // Fallback async path if tapped before warming completed
   loadAndPlayCurrentAsync();
 }
 
@@ -606,7 +613,6 @@ async function loadAndPlayCurrentAsync() {
     return;
   }
 
-  // Ensure another track wasn't selected while awaiting
   if (state.queue[state.queueIndex] !== track.id) return;
   startPlaybackWithEntrySync(track, result);
 }
@@ -636,7 +642,6 @@ function togglePlayPause() {
   }
 }
 
-// Synchronous next-track switch for iOS background playback
 function playNext(autoTriggered = false) {
   if (!state.queue.length) return;
 
@@ -810,7 +815,7 @@ function renderTrackHighlightStates() {
 }
 
 /* =========================================================
-   5.5. Built-in Version & Audio Diagnostic Card (v5)
+   5.5. Built-in Version & Audio Diagnostic Card (v6)
 ========================================================= */
 function mountAudioDiagnosticCard() {
   const manageView = document.getElementById('view-manage');
@@ -820,9 +825,9 @@ function mountAudioDiagnosticCard() {
   card.id = 'audio-diag-card';
   card.className = 'ios-card';
   card.innerHTML = `
-    <div class="card-badge">アプリ状態（v5）</div>
+    <div class="card-badge">アプリ状態（v6）</div>
     <h3 class="migration-title">音声エンジン診断</h3>
-    <p class="migration-desc">v5（同期再生・先読みキャッシュ対応）で動作中です。音が出ない場合は下のボタンで確認できます。</p>
+    <p class="migration-desc">v6（プレイリスト並び替え・同期再生・先読みキャッシュ対応）で動作中です。</p>
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button class="secondary-action-btn full-width" id="btn-diag-beep">テスト音（ピッ）を鳴らす</button>
       <button class="secondary-action-btn full-width" id="btn-diag-native">選択中の曲を標準プレイヤーで確認</button>
@@ -1041,7 +1046,7 @@ function renderHeavyTracksList() {
 function exportBackupFile() {
   const payload = {
     app: 'AppleMusicLocalPWA',
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
     tracks: state.tracks.map((t) => ({
       id: t.id,
@@ -1055,11 +1060,12 @@ function exportBackupFile() {
       duration: t.duration || 0,
       addedAt: t.addedAt || Date.now(),
     })),
-    playlists: state.playlists.map((p) => ({
+    playlists: state.playlists.map((p, idx) => ({
       id: p.id,
       name: p.name,
       cover: p.cover || '',
       trackIds: p.trackIds || [],
+      order: typeof p.order === 'number' ? p.order : idx,
       createdAt: p.createdAt || Date.now(),
     })),
   };
@@ -1104,7 +1110,9 @@ async function handleImportBackupFile(file) {
       restoredTracks++;
     }
 
-    for (const pl of data.playlists) {
+    for (let i = 0; i < data.playlists.length; i++) {
+      const pl = { ...data.playlists[i] };
+      if (typeof pl.order !== 'number') pl.order = i;
       await dbPut(STORE_PLAYLISTS, pl);
     }
 
@@ -1312,7 +1320,7 @@ function createTrackRowElement(track, listIds, { editMode = false, onRemoveFromP
     : '';
 
   const rightControlHtml = editMode
-    ? `<div class="drag-handle" aria-label="並び替えハンドル"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></div>`
+    ? `<div class="drag-handle" aria-label="並び替えハンドル" style="touch-action:none;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></div>`
     : `<button class="track-more-btn" aria-label="メニュー"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></button>`;
 
   const cloudIcon = isMissing
@@ -1337,7 +1345,6 @@ function createTrackRowElement(track, listIds, { editMode = false, onRemoveFromP
   `;
 
   if (!editMode) {
-    // Pre-warm audio URL the instant the user touches the row
     const warm = () => warmTrackUrl(track.id);
     li.addEventListener('touchstart', warm, { passive: true });
     li.addEventListener('pointerdown', warm, { passive: true });
@@ -1378,9 +1385,28 @@ function renderPlaylistsView() {
   overview.classList.remove('hidden');
   detail.classList.add('hidden');
 
+  if (state.playlists.length < 2) {
+    state.playlistsOverviewEditMode = false;
+  }
+  const isOverviewEdit = state.playlistsOverviewEditMode;
+
   const empty = document.getElementById('playlists-empty');
   const listEl = document.getElementById('playlist-list');
   empty.classList.toggle('hidden', state.playlists.length > 0);
+
+  let hintEl = document.getElementById('playlists-overview-reorder-hint');
+  if (!hintEl && listEl && listEl.parentNode) {
+    hintEl = document.createElement('p');
+    hintEl.id = 'playlists-overview-reorder-hint';
+    hintEl.style.cssText =
+      'font-size:12px;color:var(--text-secondary);margin:0 0 10px 4px;';
+    hintEl.textContent = '右側の ≡ を上下にドラッグして順番を入れ替えられます';
+    listEl.parentNode.insertBefore(hintEl, listEl);
+  }
+  if (hintEl) {
+    hintEl.classList.toggle('hidden', !isOverviewEdit);
+  }
+
   listEl.innerHTML = '';
 
   state.playlists.forEach((pl) => {
@@ -1388,6 +1414,12 @@ function renderPlaylistsView() {
     const coverSrc = pl.cover || (validTracks[0] && validTracks[0].artwork) || '';
     const li = document.createElement('li');
     li.className = 'playlist-row';
+    li.dataset.playlistId = pl.id;
+
+    const rightIconHtml = isOverviewEdit
+      ? `<div class="drag-handle" aria-label="プレイリスト並び替えハンドル" style="touch-action:none;cursor:grab;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></div>`
+      : `<svg class="playlist-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+
     li.innerHTML = `
       <div class="playlist-thumb">
         ${coverSrc
@@ -1398,17 +1430,25 @@ function renderPlaylistsView() {
         <div class="playlist-row-name">${escapeHtml(pl.name)}</div>
         <div class="playlist-row-count">${validTracks.length}曲</div>
       </div>
-      <svg class="playlist-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg>
+      ${rightIconHtml}
     `;
-    li.addEventListener('click', () => {
-      state.selectedPlaylistId = pl.id;
-      state.playlistEditMode = false;
-      renderPlaylistsView();
-      updateTopNavBar();
-      document.getElementById('main-scroll').scrollTop = 0;
-    });
+
+    if (!isOverviewEdit) {
+      li.addEventListener('click', () => {
+        state.selectedPlaylistId = pl.id;
+        state.playlistEditMode = false;
+        renderPlaylistsView();
+        updateTopNavBar();
+        document.getElementById('main-scroll').scrollTop = 0;
+      });
+    }
+
     listEl.appendChild(li);
   });
+
+  if (isOverviewEdit) {
+    attachPlaylistReorderHandlers(listEl);
+  }
 }
 
 function renderPlaylistDetail(pl) {
@@ -1461,7 +1501,7 @@ function renderPlaylistDetail(pl) {
 }
 
 /* =========================================================
-   10. iOS Handle-Only Touch Reordering
+   10. iOS Handle-Only Touch Reordering (Tracks & Playlists)
 ========================================================= */
 function attachTouchReorderHandlers(listEl, playlist) {
   let draggingRow = null;
@@ -1509,6 +1549,95 @@ function attachTouchReorderHandlers(listEl, playlist) {
 
       playlist.trackIds = Array.from(listEl.children).map((el) => el.dataset.trackId);
       await dbPut(STORE_PLAYLISTS, playlist);
+    };
+
+    handle.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      onStart(e.touches[0].clientY);
+    }, { passive: false });
+
+    handle.addEventListener('touchmove', (e) => {
+      if (!draggingRow) return;
+      e.preventDefault();
+      onMove(e.touches[0].clientY);
+    }, { passive: false });
+
+    handle.addEventListener('touchend', onEnd);
+    handle.addEventListener('touchcancel', onEnd);
+
+    handle.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      onStart(e.clientY);
+      const moveListener = (me) => onMove(me.clientY);
+      const upListener = () => {
+        window.removeEventListener('mousemove', moveListener);
+        window.removeEventListener('mouseup', upListener);
+        onEnd();
+      };
+      window.addEventListener('mousemove', moveListener);
+      window.addEventListener('mouseup', upListener);
+    });
+  });
+}
+
+function attachPlaylistReorderHandlers(listEl) {
+  let draggingRow = null;
+  let startY = 0;
+
+  listEl.querySelectorAll('.drag-handle').forEach((handle) => {
+    const onStart = (clientY) => {
+      draggingRow = handle.closest('.playlist-row');
+      if (!draggingRow) return;
+      startY = clientY;
+      draggingRow.classList.add('is-dragging');
+      draggingRow.style.position = 'relative';
+      draggingRow.style.zIndex = '20';
+      draggingRow.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.14)';
+      draggingRow.style.borderRadius = '12px';
+      draggingRow.style.background = 'var(--surface, #ffffff)';
+    };
+
+    const onMove = (clientY) => {
+      if (!draggingRow) return;
+      const dy = clientY - startY;
+      draggingRow.style.transform = `translateY(${dy}px)`;
+
+      const siblings = Array.from(listEl.children).filter((el) => el !== draggingRow);
+      const dragRect = draggingRow.getBoundingClientRect();
+      const dragMid = dragRect.top + dragRect.height / 2;
+
+      for (const sib of siblings) {
+        const sibRect = sib.getBoundingClientRect();
+        const sibMid = sibRect.top + sibRect.height / 2;
+        if (dy > 0 && dragMid > sibMid && draggingRow.compareDocumentPosition(sib) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          sib.after(draggingRow);
+          startY = clientY;
+          draggingRow.style.transform = 'translateY(0px)';
+          break;
+        } else if (dy < 0 && dragMid < sibMid && draggingRow.compareDocumentPosition(sib) & Node.DOCUMENT_POSITION_PRECEDING) {
+          sib.before(draggingRow);
+          startY = clientY;
+          draggingRow.style.transform = 'translateY(0px)';
+          break;
+        }
+      }
+    };
+
+    const onEnd = async () => {
+      if (!draggingRow) return;
+      draggingRow.classList.remove('is-dragging');
+      draggingRow.style.transform = '';
+      draggingRow.style.position = '';
+      draggingRow.style.zIndex = '';
+      draggingRow.style.boxShadow = '';
+      draggingRow.style.borderRadius = '';
+      draggingRow.style.background = '';
+      draggingRow = null;
+
+      const orderedIds = Array.from(listEl.children).map((el) => el.dataset.playlistId);
+      const byId = new Map(state.playlists.map((p) => [p.id, p]));
+      state.playlists = orderedIds.map((id) => byId.get(id)).filter(Boolean);
+      await persistPlaylistOrder();
     };
 
     handle.addEventListener('touchstart', (e) => {
@@ -1640,6 +1769,16 @@ function updateTopNavBar() {
       });
       right.appendChild(editBtn);
     }
+  } else if (state.activeTab === 'playlists' && state.playlists.length >= 2) {
+    const editBtn = document.createElement('button');
+    editBtn.className = `nav-text-btn${state.playlistsOverviewEditMode ? ' bold' : ''}`;
+    editBtn.textContent = state.playlistsOverviewEditMode ? '完了' : '編集';
+    editBtn.addEventListener('click', () => {
+      state.playlistsOverviewEditMode = !state.playlistsOverviewEditMode;
+      renderPlaylistsView();
+      updateTopNavBar();
+    });
+    right.appendChild(editBtn);
   }
 }
 
@@ -1647,6 +1786,7 @@ function switchTab(tabName) {
   state.activeTab = tabName;
   if (tabName !== 'playlists') {
     state.playlistEditMode = false;
+    state.playlistsOverviewEditMode = false;
   }
 
   document.querySelectorAll('.tab-view').forEach((v) => v.classList.remove('active'));
@@ -1765,6 +1905,7 @@ function openEditTrackModal(track) {
 }
 
 function openCreatePlaylistModal() {
+  state.playlistsOverviewEditMode = false;
   openModal({
     title: '新規プレイリスト',
     doneLabel: '作成',
@@ -1785,10 +1926,11 @@ function openCreatePlaylistModal() {
         name,
         cover: '',
         trackIds: [],
+        order: 0,
         createdAt: Date.now(),
       };
-      await dbPut(STORE_PLAYLISTS, pl);
       state.playlists.unshift(pl);
+      await persistPlaylistOrder();
       closeModal();
       renderAll();
       showToast(`「${name}」を作成しました`);
@@ -2058,7 +2200,14 @@ async function reloadStateFromDB() {
     dbGetAll(STORE_PLAYLISTS),
   ]);
   state.tracks = tracks.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
-  state.playlists = playlists.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  state.playlists = playlists.sort((a, b) => {
+    const hasOrderA = typeof a.order === 'number';
+    const hasOrderB = typeof b.order === 'number';
+    if (hasOrderA && hasOrderB) return a.order - b.order;
+    if (hasOrderA) return -1;
+    if (hasOrderB) return 1;
+    return (b.createdAt || 0) - (a.createdAt || 0);
+  });
 }
 
 function bindEvents() {
@@ -2126,6 +2275,7 @@ function bindEvents() {
     if (!pl) return;
     await dbDelete(STORE_PLAYLISTS, pl.id);
     state.playlists = state.playlists.filter((p) => p.id !== pl.id);
+    await persistPlaylistOrder();
     state.selectedPlaylistId = null;
     state.playlistEditMode = false;
     renderAll();
