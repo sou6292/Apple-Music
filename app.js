@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v2: Background Gapless Preload Fix for iOS Safari)
+   (v3: iOS Permanent Binary Storage + Audio Unlock + Preload)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -8,6 +8,9 @@ const DB_VERSION = 1;
 const STORE_TRACKS = 'tracks';
 const STORE_AUDIO = 'audioBlobs';
 const STORE_PLAYLISTS = 'playlists';
+
+const SILENT_WAV =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
 const state = {
   tracks: [],
@@ -24,10 +27,13 @@ const state = {
   shuffle: false,
   repeatMode: 'off', // 'off' | 'all' | 'one'
   currentObjectUrl: null,
+  audioUnlocked: false,
+  isUnlocking: false,
 
-  // Background Preload Cache for iOS Continuous Playback
+  // Background Preload Cache
   preloadedTrackId: null,
   preloadedObjectUrl: null,
+  preloadingTrackId: null,
 
   // UI & Relink
   singleRelinkTargetId: null,
@@ -99,7 +105,7 @@ function dbDelete(storeName, key) {
 }
 
 /* =========================================================
-   2. Utilities (Formatting, Icons, ID, Image Compression)
+   2. Utilities (Formatting, MIME, Binary Storage, Icons)
 ========================================================= */
 function generateId(prefix = 'id') {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -135,7 +141,67 @@ function normalizeText(str) {
   return (str || '').toLowerCase().replace(/[\s_\-()\[\]【】「」]/g, '');
 }
 
-function showToast(msg, duration = 2600) {
+function guessAudioMimeType(fileName, fallbackType) {
+  if (fallbackType && fallbackType.startsWith('audio/') && fallbackType !== 'audio/x-m4a') {
+    return fallbackType;
+  }
+  const ext = (fileName || '').split('.').pop().toLowerCase();
+  const map = {
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    mp4: 'audio/mp4',
+    aac: 'audio/aac',
+    wav: 'audio/wav',
+    flac: 'audio/flac',
+    ogg: 'audio/ogg',
+    webm: 'audio/webm',
+  };
+  return map[ext] || 'audio/mpeg';
+}
+
+async function fileToPermanentAudioRecord(id, file) {
+  const buffer = await file.arrayBuffer();
+  const type = guessAudioMimeType(file.name, file.type);
+  return { id, buffer, type, size: buffer.byteLength };
+}
+
+async function resolveAudioUrl(record, track) {
+  if (!record) return { url: null, reason: 'MISSING' };
+  const mime = guessAudioMimeType(
+    track.fileName,
+    record.type || (record.blob && record.blob.type)
+  );
+
+  // Permanent ArrayBuffer storage (survives iOS PWA force-quit)
+  if (record.buffer && record.buffer.byteLength > 0) {
+    const blob = new Blob([record.buffer], { type: mime });
+    return { url: URL.createObjectURL(blob), reason: null };
+  }
+
+  // Legacy Blob/File record -> read bytes and auto-upgrade to permanent storage
+  if (record.blob) {
+    try {
+      const buf = await record.blob.arrayBuffer();
+      if (!buf || buf.byteLength === 0) {
+        return { url: null, reason: 'PURGED' };
+      }
+      await dbPut(STORE_AUDIO, {
+        id: track.id,
+        buffer: buf,
+        type: mime,
+        size: buf.byteLength,
+      });
+      const blob = new Blob([buf], { type: mime });
+      return { url: URL.createObjectURL(blob), reason: null };
+    } catch {
+      return { url: null, reason: 'PURGED' };
+    }
+  }
+
+  return { url: null, reason: 'MISSING' };
+}
+
+function showToast(msg, duration = 3000) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.remove('hidden');
@@ -313,8 +379,31 @@ function updateDynamicMeshColors(artworkDataUrl) {
 }
 
 /* =========================================================
-   5. Playback Engine, Preloader & Media Session API
+   5. Playback Engine, iOS Unlock, Preloader & Media Session
 ========================================================= */
+function unlockAudioForIOS() {
+  if (state.audioUnlocked) return;
+  state.audioUnlocked = true;
+  state.isUnlocking = true;
+  audio.muted = false;
+  audio.volume = 1;
+  audio.src = SILENT_WAV;
+  const p = audio.play();
+  if (p && typeof p.then === 'function') {
+    p.then(() => {
+      if (state.isUnlocking) {
+        audio.pause();
+        state.isUnlocking = false;
+      }
+    }).catch(() => {
+      state.isUnlocking = false;
+      state.audioUnlocked = false;
+    });
+  } else {
+    state.isUnlocking = false;
+  }
+}
+
 function getTrackById(id) {
   return state.tracks.find((t) => t.id === id) || null;
 }
@@ -332,6 +421,7 @@ function clearPreloadedNext() {
   }
   state.preloadedTrackId = null;
   state.preloadedObjectUrl = null;
+  state.preloadingTrackId = null;
 }
 
 function getNextQueueIndex(autoTriggered = false) {
@@ -351,37 +441,54 @@ async function preloadNextTrack() {
     clearPreloadedNext();
     return;
   }
-  // Always preload the next track in line (wrapping to 0 so manual next is also instant)
   const nextIdx = getNextQueueIndex(false);
   if (nextIdx < 0) return;
 
   const nextTrackId = state.queue[nextIdx];
-  if (!nextTrackId || nextTrackId === state.preloadedTrackId) return;
+  if (
+    !nextTrackId ||
+    nextTrackId === state.preloadedTrackId ||
+    nextTrackId === state.preloadingTrackId
+  ) {
+    return;
+  }
 
-  // If the next track is the same as the current one (single-track queue), reuse URL
   if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
     state.preloadedTrackId = nextTrackId;
     state.preloadedObjectUrl = state.currentObjectUrl;
     return;
   }
 
+  const nextTrack = getTrackById(nextTrackId);
+  if (!nextTrack || nextTrack.hasAudio === false) return;
+
+  state.preloadingTrackId = nextTrackId;
   try {
     const record = await dbGet(STORE_AUDIO, nextTrackId);
-    if (!record || !record.blob) return;
+    const resolved = await resolveAudioUrl(record, nextTrack);
+    if (!resolved.url) {
+      state.preloadingTrackId = null;
+      return;
+    }
 
-    // Verify queue did not change while reading IndexedDB
     const latestNextIdx = getNextQueueIndex(false);
-    if (state.queue[latestNextIdx] !== nextTrackId) return;
+    if (state.queue[latestNextIdx] !== nextTrackId) {
+      URL.revokeObjectURL(resolved.url);
+      state.preloadingTrackId = null;
+      return;
+    }
 
     clearPreloadedNext();
     state.preloadedTrackId = nextTrackId;
-    state.preloadedObjectUrl = URL.createObjectURL(record.blob);
+    state.preloadedObjectUrl = resolved.url;
   } catch {
-    // Non-fatal; fallback will load normally
+    state.preloadingTrackId = null;
   }
 }
 
 async function playTrackFromList(trackId, listIds, forceShuffle = false) {
+  unlockAudioForIOS();
+
   const playable = getPlayableTracks(listIds);
   if (!playable.length) {
     showToast('再生可能な音声ファイルがありません');
@@ -421,20 +528,34 @@ async function loadAndPlayCurrent() {
   }
 
   const record = await dbGet(STORE_AUDIO, track.id);
-  if (!record || !record.blob) {
+  const resolved = await resolveAudioUrl(record, track);
+
+  if (!resolved.url) {
     track.hasAudio = false;
     await dbPut(STORE_TRACKS, track);
     renderAll();
-    showToast('音声データが見つかりません');
+    if (resolved.reason === 'PURGED') {
+      showToast(
+        'iPhoneの再起動で仮保存の音声が切れました。「管理・移行」のStep 2から選び直すと永久保存されます',
+        5500
+      );
+    } else {
+      showToast('音声データが見つかりません。「管理・移行」から復元してください', 4000);
+    }
     return;
   }
 
   const oldUrl = state.currentObjectUrl;
-  state.currentObjectUrl = URL.createObjectURL(record.blob);
+  state.currentObjectUrl = resolved.url;
   state.currentTrackId = track.id;
+  state.isUnlocking = false;
 
+  audio.muted = false;
+  audio.volume = 1;
   audio.loop = state.repeatMode === 'one';
   audio.src = state.currentObjectUrl;
+  audio.load();
+
   updatePlayerVisuals(track);
   updateMediaSession(track);
   renderTrackHighlightStates();
@@ -442,8 +563,11 @@ async function loadAndPlayCurrent() {
   try {
     await audio.play();
     state.isPlaying = true;
-  } catch {
+  } catch (err) {
     state.isPlaying = false;
+    if (err && err.name !== 'AbortError') {
+      showToast(`再生できませんでした（${err.name}）。もう一度再生ボタンを押してください`, 3800);
+    }
   }
   updatePlayPauseIcons();
 
@@ -451,7 +575,6 @@ async function loadAndPlayCurrent() {
     setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
   }
 
-  // Preload the next track immediately while audio session is active
   preloadNextTrack();
 }
 
@@ -461,8 +584,15 @@ function togglePlayPause() {
     if (allIds.length) playTrackFromList(allIds[0], allIds);
     return;
   }
+  state.isUnlocking = false;
+  audio.muted = false;
+  audio.volume = 1;
   if (audio.paused) {
-    audio.play().catch(() => {});
+    audio.play().catch((err) => {
+      if (err && err.name !== 'AbortError') {
+        showToast(`再生エラー: ${err.name}`);
+      }
+    });
   } else {
     audio.pause();
   }
@@ -470,6 +600,7 @@ function togglePlayPause() {
 
 // Synchronous next-track switch using preloaded ObjectURL (critical for iOS background playback)
 function playNext(autoTriggered = false) {
+  if (!autoTriggered) unlockAudioForIOS();
   if (!state.queue.length) return;
 
   if (autoTriggered && state.repeatMode === 'one') {
@@ -489,19 +620,33 @@ function playNext(autoTriggered = false) {
   const nextTrackId = state.queue[nextIdx];
   const track = getTrackById(nextTrackId);
 
-  // Fast synchronous path: keeps iOS audio session alive without any await gap
+  if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
+    audio.currentTime = 0;
+    audio.play().catch(() => {});
+    return;
+  }
+
   if (track && state.preloadedTrackId === nextTrackId && state.preloadedObjectUrl) {
     const oldUrl = state.currentObjectUrl;
     state.currentObjectUrl = state.preloadedObjectUrl;
     state.currentTrackId = nextTrackId;
     state.preloadedTrackId = null;
     state.preloadedObjectUrl = null;
+    state.preloadingTrackId = null;
+    state.isUnlocking = false;
 
+    audio.muted = false;
+    audio.volume = 1;
     audio.loop = state.repeatMode === 'one';
     audio.src = state.currentObjectUrl;
+    audio.load();
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch(() => {});
+      playPromise.catch((err) => {
+        if (err && err.name !== 'AbortError') {
+          showToast(`次の曲の再生エラー: ${err.name}`);
+        }
+      });
     }
 
     state.isPlaying = true;
@@ -514,16 +659,15 @@ function playNext(autoTriggered = false) {
       setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
     }
 
-    // Queue up the next song in advance
     preloadNextTrack();
     return;
   }
 
-  // Fallback if not yet preloaded
   loadAndPlayCurrent();
 }
 
 async function playPrev() {
+  unlockAudioForIOS();
   if (!state.queue.length) return;
   if (audio.currentTime > 3) {
     audio.currentTime = 0;
@@ -575,7 +719,6 @@ function updatePositionState() {
 function updatePlayerVisuals(track) {
   document.getElementById('mini-player').classList.remove('hidden');
 
-  // Mini Player
   document.getElementById('mini-title').textContent = track.title;
   document.getElementById('mini-artist').textContent = track.artist;
   const miniImg = document.getElementById('mini-art-img');
@@ -589,7 +732,6 @@ function updatePlayerVisuals(track) {
     miniPh.classList.remove('hidden');
   }
 
-  // Fullscreen Player
   const fpTitle = document.getElementById('fp-title');
   const fpArtist = document.getElementById('fp-artist');
   fpTitle.textContent = track.title;
@@ -658,7 +800,7 @@ function renderTrackHighlightStates() {
 }
 
 /* =========================================================
-   6. Import Audio Files
+   6. Import Audio Files (Permanent Binary Storage)
 ========================================================= */
 async function handleImportAudioFiles(files) {
   if (!files || !files.length) return;
@@ -671,6 +813,7 @@ async function handleImportAudioFiles(files) {
     const duration = await probeAudioDuration(file);
     const id = generateId('trk');
     const artworkBytes = estimateStringBytes(meta.artwork);
+    const audioRecord = await fileToPermanentAudioRecord(id, file);
 
     const trackObj = {
       id,
@@ -680,13 +823,13 @@ async function handleImportAudioFiles(files) {
       artwork: meta.artwork,
       artworkBytes,
       fileName: file.name,
-      fileSize: file.size,
+      fileSize: audioRecord.size || file.size,
       duration,
       hasAudio: true,
       addedAt: Date.now() + added,
     };
 
-    await dbPut(STORE_AUDIO, { id, blob: file });
+    await dbPut(STORE_AUDIO, audioRecord);
     await dbPut(STORE_TRACKS, trackObj);
     state.tracks.unshift(trackObj);
     added++;
@@ -864,9 +1007,12 @@ async function handleImportBackupFile(file) {
     for (const incoming of data.tracks) {
       const existing = getTrackById(incoming.id);
       const existingAudio = existing ? await dbGet(STORE_AUDIO, incoming.id) : null;
+      const hasValidAudio = Boolean(
+        existingAudio && (existingAudio.buffer || existingAudio.blob)
+      );
       const trackObj = {
         ...incoming,
-        hasAudio: Boolean(existingAudio && existingAudio.blob),
+        hasAudio: hasValidAudio,
       };
       await dbPut(STORE_TRACKS, trackObj);
       restoredTracks++;
@@ -899,8 +1045,9 @@ async function handleImportBackupFile(file) {
 async function handleBulkRelinkFiles(files) {
   if (!files || !files.length) return;
   const missingTracks = state.tracks.filter((t) => t.hasAudio === false);
-  if (!missingTracks.length) {
-    showToast('未復元の曲はありません。通常の曲追加を行います');
+  const targetTracks = missingTracks.length ? missingTracks : state.tracks;
+
+  if (!targetTracks.length) {
     await handleImportAudioFiles(files);
     return;
   }
@@ -913,9 +1060,9 @@ async function handleBulkRelinkFiles(files) {
   const detailEl = document.getElementById('restore-progress-detail');
 
   progressBox.classList.remove('hidden');
-  const totalMissing = missingTracks.length;
+  const totalTargets = targetTracks.length;
   let matchedCount = 0;
-  const unmatchedTracks = new Set(missingTracks.map((t) => t.id));
+  const unmatchedTracks = new Set(targetTracks.map((t) => t.id));
 
   for (let i = 0; i < fileList.length; i++) {
     const file = fileList[i];
@@ -947,33 +1094,34 @@ async function handleBulkRelinkFiles(files) {
 
     if (candidate) {
       const duration = candidate.duration || (await probeAudioDuration(file));
+      const audioRecord = await fileToPermanentAudioRecord(candidate.id, file);
       candidate.hasAudio = true;
-      candidate.fileSize = file.size;
+      candidate.fileSize = audioRecord.size || file.size;
       candidate.fileName = file.name;
       candidate.duration = duration;
-      await dbPut(STORE_AUDIO, { id: candidate.id, blob: file });
+      await dbPut(STORE_AUDIO, audioRecord);
       await dbPut(STORE_TRACKS, candidate);
       unmatchedTracks.delete(candidate.id);
       matchedCount++;
     }
 
     const pct = Math.round(((i + 1) / fileList.length) * 100);
-    titleEl.textContent = `復元処理中... (${matchedCount} / ${totalMissing}曲)`;
+    titleEl.textContent = `復元処理中... (${matchedCount} / ${totalTargets}曲)`;
     pctEl.textContent = `${pct}%`;
     fillEl.style.width = `${pct}%`;
-    detailEl.textContent = `解析中: ${file.name}`;
+    detailEl.textContent = `保存中: ${file.name}`;
   }
 
   await reloadStateFromDB();
   renderAll();
 
   const remaining = state.tracks.filter((t) => t.hasAudio === false).length;
-  const doneTotal = totalMissing - remaining;
-  const finalPct = totalMissing > 0 ? Math.round((doneTotal / totalMissing) * 100) : 100;
+  const doneTotal = totalTargets - remaining;
+  const finalPct = totalTargets > 0 ? Math.round((Math.min(doneTotal, totalTargets) / totalTargets) * 100) : 100;
 
   titleEl.textContent = remaining === 0
-    ? `${totalMissing}曲中 ${totalMissing}曲の復元が完了しました！`
-    : `${totalMissing}曲中 ${doneTotal}曲の復元が完了しました`;
+    ? `${matchedCount}曲の復元・永久保存が完了しました！`
+    : `${totalTargets}曲中 ${doneTotal}曲の復元が完了しました`;
   pctEl.textContent = `${finalPct}%`;
   fillEl.style.width = `${finalPct}%`;
   detailEl.textContent = remaining === 0
@@ -990,11 +1138,12 @@ async function handleSingleRelinkFile(file) {
   if (!track) return;
 
   const duration = track.duration || (await probeAudioDuration(file));
+  const audioRecord = await fileToPermanentAudioRecord(track.id, file);
   track.hasAudio = true;
   track.fileName = file.name;
-  track.fileSize = file.size;
+  track.fileSize = audioRecord.size || file.size;
   track.duration = duration;
-  await dbPut(STORE_AUDIO, { id: track.id, blob: file });
+  await dbPut(STORE_AUDIO, audioRecord);
   await dbPut(STORE_TRACKS, track);
 
   await reloadStateFromDB();
@@ -1998,19 +2147,29 @@ function bindEvents() {
 
   // Audio Engine Events
   audio.addEventListener('play', () => {
+    if (state.isUnlocking) return;
     state.isPlaying = true;
     updatePlayPauseIcons();
     updatePositionState();
     preloadNextTrack();
   });
   audio.addEventListener('pause', () => {
+    if (state.isUnlocking) return;
     state.isPlaying = false;
     updatePlayPauseIcons();
     updatePositionState();
   });
-  audio.addEventListener('ended', () => playNext(true));
+  audio.addEventListener('ended', () => {
+    if (state.isUnlocking) return;
+    playNext(true);
+  });
+  audio.addEventListener('error', () => {
+    if (state.isUnlocking || !state.currentTrackId) return;
+    const code = audio.error ? audio.error.code : 0;
+    showToast(`音声の読み込みに失敗しました（コード: ${code}）`, 4000);
+  });
   audio.addEventListener('timeupdate', () => {
-    if (state.isScrubbing) return;
+    if (state.isScrubbing || state.isUnlocking) return;
     const dur = audio.duration;
     const cur = audio.currentTime || 0;
     if (Number.isFinite(dur) && dur > 0) {
@@ -2019,7 +2178,9 @@ function bindEvents() {
       document.getElementById('fp-time-remaining').textContent = `-${formatTime(Math.max(0, dur - cur))}`;
     }
   });
-  audio.addEventListener('loadedmetadata', updatePositionState);
+  audio.addEventListener('loadedmetadata', () => {
+    if (!state.isUnlocking) updatePositionState();
+  });
 }
 
 async function initApp() {
