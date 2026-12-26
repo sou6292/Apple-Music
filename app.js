@@ -1,5 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
+   (v2: Background Gapless Preload Fix for iOS Safari)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -23,6 +24,10 @@ const state = {
   shuffle: false,
   repeatMode: 'off', // 'off' | 'all' | 'one'
   currentObjectUrl: null,
+
+  // Background Preload Cache for iOS Continuous Playback
+  preloadedTrackId: null,
+  preloadedObjectUrl: null,
 
   // UI & Relink
   singleRelinkTargetId: null,
@@ -294,7 +299,6 @@ function updateDynamicMeshColors(artworkDataUrl) {
         count++;
       }
       if (!count) return '#2c2c34';
-      // Slightly boost saturation & prevent pure white blowout
       r = Math.min(210, Math.round((r / count) * 0.92));
       g = Math.min(210, Math.round((g / count) * 0.92));
       b = Math.min(210, Math.round((b / count) * 0.92));
@@ -309,7 +313,7 @@ function updateDynamicMeshColors(artworkDataUrl) {
 }
 
 /* =========================================================
-   5. Playback Engine & Media Session API
+   5. Playback Engine, Preloader & Media Session API
 ========================================================= */
 function getTrackById(id) {
   return state.tracks.find((t) => t.id === id) || null;
@@ -320,6 +324,61 @@ function getPlayableTracks(trackIds) {
     const t = getTrackById(id);
     return t && t.hasAudio !== false;
   });
+}
+
+function clearPreloadedNext() {
+  if (state.preloadedObjectUrl && state.preloadedObjectUrl !== state.currentObjectUrl) {
+    URL.revokeObjectURL(state.preloadedObjectUrl);
+  }
+  state.preloadedTrackId = null;
+  state.preloadedObjectUrl = null;
+}
+
+function getNextQueueIndex(autoTriggered = false) {
+  if (!state.queue.length) return -1;
+  let nextIdx = state.queueIndex + 1;
+  if (nextIdx >= state.queue.length) {
+    if (state.repeatMode === 'all' || !autoTriggered) {
+      return 0;
+    }
+    return -1;
+  }
+  return nextIdx;
+}
+
+async function preloadNextTrack() {
+  if (!state.queue.length) {
+    clearPreloadedNext();
+    return;
+  }
+  // Always preload the next track in line (wrapping to 0 so manual next is also instant)
+  const nextIdx = getNextQueueIndex(false);
+  if (nextIdx < 0) return;
+
+  const nextTrackId = state.queue[nextIdx];
+  if (!nextTrackId || nextTrackId === state.preloadedTrackId) return;
+
+  // If the next track is the same as the current one (single-track queue), reuse URL
+  if (nextTrackId === state.currentTrackId && state.currentObjectUrl) {
+    state.preloadedTrackId = nextTrackId;
+    state.preloadedObjectUrl = state.currentObjectUrl;
+    return;
+  }
+
+  try {
+    const record = await dbGet(STORE_AUDIO, nextTrackId);
+    if (!record || !record.blob) return;
+
+    // Verify queue did not change while reading IndexedDB
+    const latestNextIdx = getNextQueueIndex(false);
+    if (state.queue[latestNextIdx] !== nextTrackId) return;
+
+    clearPreloadedNext();
+    state.preloadedTrackId = nextTrackId;
+    state.preloadedObjectUrl = URL.createObjectURL(record.blob);
+  } catch {
+    // Non-fatal; fallback will load normally
+  }
 }
 
 async function playTrackFromList(trackId, listIds, forceShuffle = false) {
@@ -338,6 +397,7 @@ async function playTrackFromList(trackId, listIds, forceShuffle = false) {
   const idx = trackId ? ordered.indexOf(trackId) : 0;
   state.queue = ordered;
   state.queueIndex = idx >= 0 ? idx : 0;
+  clearPreloadedNext();
   await loadAndPlayCurrent();
 }
 
@@ -369,12 +429,11 @@ async function loadAndPlayCurrent() {
     return;
   }
 
-  if (state.currentObjectUrl) {
-    URL.revokeObjectURL(state.currentObjectUrl);
-  }
+  const oldUrl = state.currentObjectUrl;
   state.currentObjectUrl = URL.createObjectURL(record.blob);
   state.currentTrackId = track.id;
 
+  audio.loop = state.repeatMode === 'one';
   audio.src = state.currentObjectUrl;
   updatePlayerVisuals(track);
   updateMediaSession(track);
@@ -387,6 +446,13 @@ async function loadAndPlayCurrent() {
     state.isPlaying = false;
   }
   updatePlayPauseIcons();
+
+  if (oldUrl && oldUrl !== state.currentObjectUrl && oldUrl !== state.preloadedObjectUrl) {
+    setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
+  }
+
+  // Preload the next track immediately while audio session is active
+  preloadNextTrack();
 }
 
 function togglePlayPause() {
@@ -402,26 +468,59 @@ function togglePlayPause() {
   }
 }
 
-async function playNext(autoTriggered = false) {
+// Synchronous next-track switch using preloaded ObjectURL (critical for iOS background playback)
+function playNext(autoTriggered = false) {
   if (!state.queue.length) return;
+
   if (autoTriggered && state.repeatMode === 'one') {
     audio.currentTime = 0;
     audio.play().catch(() => {});
     return;
   }
 
-  let nextIdx = state.queueIndex + 1;
-  if (nextIdx >= state.queue.length) {
-    if (state.repeatMode === 'all' || !autoTriggered) {
-      nextIdx = 0;
-    } else {
-      state.isPlaying = false;
-      updatePlayPauseIcons();
-      return;
-    }
+  const nextIdx = getNextQueueIndex(autoTriggered);
+  if (nextIdx < 0) {
+    state.isPlaying = false;
+    updatePlayPauseIcons();
+    return;
   }
+
   state.queueIndex = nextIdx;
-  await loadAndPlayCurrent();
+  const nextTrackId = state.queue[nextIdx];
+  const track = getTrackById(nextTrackId);
+
+  // Fast synchronous path: keeps iOS audio session alive without any await gap
+  if (track && state.preloadedTrackId === nextTrackId && state.preloadedObjectUrl) {
+    const oldUrl = state.currentObjectUrl;
+    state.currentObjectUrl = state.preloadedObjectUrl;
+    state.currentTrackId = nextTrackId;
+    state.preloadedTrackId = null;
+    state.preloadedObjectUrl = null;
+
+    audio.loop = state.repeatMode === 'one';
+    audio.src = state.currentObjectUrl;
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {});
+    }
+
+    state.isPlaying = true;
+    updatePlayerVisuals(track);
+    updateMediaSession(track);
+    updatePlayPauseIcons();
+    renderTrackHighlightStates();
+
+    if (oldUrl && oldUrl !== state.currentObjectUrl) {
+      setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
+    }
+
+    // Queue up the next song in advance
+    preloadNextTrack();
+    return;
+  }
+
+  // Fallback if not yet preloaded
+  loadAndPlayCurrent();
 }
 
 async function playPrev() {
@@ -431,6 +530,7 @@ async function playPrev() {
     return;
   }
   state.queueIndex = (state.queueIndex - 1 + state.queue.length) % state.queue.length;
+  clearPreloadedNext();
   await loadAndPlayCurrent();
 }
 
@@ -618,7 +718,6 @@ async function updateStorageView() {
 
   const actualUsed = audioBytes + metaArtBytes;
 
-  // Estimate browser quota with safe fallback
   let quota = 0;
   let browserUsage = 0;
   if (navigator.storage && navigator.storage.estimate) {
@@ -629,10 +728,9 @@ async function updateStorageView() {
     } catch {}
   }
 
-  // Fallback if iOS Safari returns 0 or unrealistically tiny quota
   let quotaIsEstimatedFallback = false;
   if (!quota || quota < actualUsed + 10 * 1024 * 1024) {
-    quota = Math.max(actualUsed * 4, 2 * 1024 ** 3); // 2GB conservative fallback
+    quota = Math.max(actualUsed * 4, 2 * 1024 ** 3);
     quotaIsEstimatedFallback = true;
   }
 
@@ -643,21 +741,17 @@ async function updateStorageView() {
   const metaPctRaw = quota > 0 ? (metaArtBytes / quota) * 100 : 0;
   const totalPct = Math.min(100, audioPctRaw + metaPctRaw);
 
-  // Visual bar minimum visibility so non-zero segments remain visible
   const barAudioPct = audioBytes > 0 ? Math.max(1.8, Math.min(96, audioPctRaw)) : 0;
   const barMetaPct = metaArtBytes > 0 ? Math.max(1.2, Math.min(98 - barAudioPct, metaPctRaw)) : 0;
 
-  // Update Numbers
   document.getElementById('storage-used-text').textContent = `${formatBytes(displayedUsed)} 使用中`;
   document.getElementById('storage-quota-text').textContent = quotaIsEstimatedFallback
     ? `上限目安 約 ${formatBytes(quota)}（端末空き容量に応じて拡張）`
     : `上限目安 約 ${formatBytes(quota)}`;
 
-  // Update Segmented Bar
   document.getElementById('bar-seg-audio').style.width = `${barAudioPct}%`;
   document.getElementById('bar-seg-meta').style.width = `${barMetaPct}%`;
 
-  // Update Ring Graph (circumference = 2 * PI * 26 = 163.36)
   const C = 163.36;
   const audioArcLen = (Math.min(100, audioPctRaw) / 100) * C;
   const combinedArcLen = (totalPct / 100) * C;
@@ -666,13 +760,11 @@ async function updateStorageView() {
   document.getElementById('storage-percent-label').textContent =
     totalPct > 0 && totalPct < 1 ? '<1%' : `${Math.round(totalPct)}%`;
 
-  // Legend
   const pctStr = (p) => (p > 0 && p < 0.1 ? '<0.1%' : `${p.toFixed(1)}%`);
   document.getElementById('legend-audio-val').textContent = `${formatBytes(audioBytes)} (${pctStr(audioPctRaw)})`;
   document.getElementById('legend-meta-val').textContent = `${formatBytes(metaArtBytes)} (${pctStr(metaPctRaw)})`;
   document.getElementById('legend-free-val').textContent = formatBytes(freeBytes);
 
-  // Remaining Songs Estimate
   const tracksWithAudio = state.tracks.filter((t) => t.hasAudio !== false && t.fileSize > 0);
   const avgSize = tracksWithAudio.length
     ? tracksWithAudio.reduce((sum, t) => sum + t.fileSize, 0) / tracksWithAudio.length
@@ -685,7 +777,6 @@ async function updateStorageView() {
     ? `現在の平均 1曲＝${formatBytes(avgSize)} から算出`
     : '標準 1曲＝5.0 MB 換算（曲を追加すると実測値で再計算）';
 
-  // Render Heavy Tracks List
   renderHeavyTracksList();
 }
 
@@ -830,31 +921,25 @@ async function handleBulkRelinkFiles(files) {
     const file = fileList[i];
     const baseName = normalizeText(stripExtension(file.name));
 
-    // Multi-stage smart matching
     let candidate = null;
     const candidatesPool = state.tracks.filter((t) => unmatchedTracks.has(t.id));
 
-    // 1. Exact fileName match
     candidate = candidatesPool.find((t) => t.fileName && t.fileName === file.name);
 
-    // 2. Normalized filename without extension
     if (!candidate) {
       candidate = candidatesPool.find((t) => normalizeText(stripExtension(t.fileName)) === baseName);
     }
 
-    // 3. Normalized title match
     if (!candidate) {
       candidate = candidatesPool.find((t) => normalizeText(t.title) === baseName);
     }
 
-    // 4. Read ID3 tag if still not found
     if (!candidate) {
       const meta = await readAudioMetadata(file);
       const normTitle = normalizeText(meta.title);
       candidate = candidatesPool.find((t) => normalizeText(t.title) === normTitle);
     }
 
-    // 5. Exact file size match (last resort if unique)
     if (!candidate && file.size > 0) {
       const sameSize = candidatesPool.filter((t) => t.fileSize === file.size);
       if (sameSize.length === 1) candidate = sameSize[0];
@@ -951,7 +1036,6 @@ function renderLibraryView() {
   quick.classList.toggle('hidden', !hasTracks);
   recentSec.classList.toggle('hidden', !hasTracks);
 
-  // Recent 4 Grid
   recentGrid.innerHTML = '';
   const allIds = state.tracks.map((t) => t.id);
   state.tracks.slice(0, 4).forEach((track) => {
@@ -970,7 +1054,6 @@ function renderLibraryView() {
     recentGrid.appendChild(btn);
   });
 
-  // All Tracks List
   listEl.innerHTML = '';
   state.tracks.forEach((track) => {
     listEl.appendChild(createTrackRowElement(track, allIds, { editMode: false }));
@@ -1195,7 +1278,6 @@ function attachTouchReorderHandlers(listEl, playlist) {
     handle.addEventListener('touchend', onEnd);
     handle.addEventListener('touchcancel', onEnd);
 
-    // Desktop Mouse Support
     handle.addEventListener('mousedown', (e) => {
       e.preventDefault();
       onStart(e.clientY);
@@ -1549,7 +1631,6 @@ function openAddSongsToPlaylistModal(pl) {
           .join('')
       : '<p style="text-align:center;color:var(--text-secondary)">ライブラリに曲がありません</p>',
     onDone: async () => {
-      // Preserve existing order, append newly selected
       const preserved = (pl.trackIds || []).filter((id) => selected.has(id));
       const newlyAdded = Array.from(selected).filter((id) => !preserved.includes(id));
       pl.trackIds = [...preserved, ...newlyAdded];
@@ -1578,6 +1659,10 @@ async function deleteTrackCompletely(trackId) {
   await dbDelete(STORE_AUDIO, trackId);
   state.tracks = state.tracks.filter((t) => t.id !== trackId);
 
+  if (state.preloadedTrackId === trackId) {
+    clearPreloadedNext();
+  }
+
   for (const pl of state.playlists) {
     if (pl.trackIds.includes(trackId)) {
       pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
@@ -1585,12 +1670,16 @@ async function deleteTrackCompletely(trackId) {
     }
   }
 
+  state.queue = state.queue.filter((id) => id !== trackId);
+
   if (state.currentTrackId === trackId) {
     audio.pause();
     state.isPlaying = false;
     state.currentTrackId = null;
     document.getElementById('mini-player').classList.add('hidden');
     closeFullPlayer();
+  } else {
+    preloadNextTrack();
   }
 
   renderAll();
@@ -1630,7 +1719,6 @@ function setupFullPlayerGestures() {
   const seekSection = document.getElementById('fp-seek-section');
   const seekTrack = document.getElementById('fp-seek-track');
 
-  // Swipe down to dismiss
   let startY = 0;
   let currentDy = 0;
   let swipeActive = false;
@@ -1663,7 +1751,6 @@ function setupFullPlayerGestures() {
     }
   });
 
-  // Thin-to-Thick Interactive Seek Bar
   const updateSeekFromClientX = (clientX, commit = false) => {
     const rect = seekTrack.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
@@ -1700,7 +1787,6 @@ function setupFullPlayerGestures() {
     seekSection.classList.remove('scrubbing');
   });
 
-  // Mouse support for desktop testing
   seekSection.addEventListener('mousedown', (e) => {
     state.isScrubbing = true;
     seekSection.classList.add('scrubbing');
@@ -1731,19 +1817,16 @@ async function reloadStateFromDB() {
 }
 
 function bindEvents() {
-  // Scroll -> Large title collapses into frosted top bar
   const mainScroll = document.getElementById('main-scroll');
   const topNav = document.getElementById('top-nav');
   mainScroll.addEventListener('scroll', () => {
     topNav.classList.toggle('scrolled', mainScroll.scrollTop > 36);
   }, { passive: true });
 
-  // Bottom Tabs
   document.querySelectorAll('.tab-item').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Add Audio Triggers
   const triggerAddAudio = () => {
     const input = document.getElementById('input-audio-files');
     input.value = '';
@@ -1755,7 +1838,6 @@ function bindEvents() {
     handleImportAudioFiles(e.target.files);
   });
 
-  // Library Quick Play / Shuffle
   document.getElementById('btn-play-all').addEventListener('click', () => {
     state.shuffle = false;
     const ids = state.tracks.map((t) => t.id);
@@ -1766,7 +1848,6 @@ function bindEvents() {
     if (ids.length) playTrackFromList(null, ids, true);
   });
 
-  // Playlists
   document.getElementById('btn-create-playlist').addEventListener('click', openCreatePlaylistModal);
   document.getElementById('btn-create-playlist-empty').addEventListener('click', openCreatePlaylistModal);
 
@@ -1816,7 +1897,6 @@ function bindEvents() {
     });
   });
 
-  // Search
   const searchInput = document.getElementById('search-input');
   const clearBtn = document.getElementById('btn-search-clear');
   searchInput.addEventListener('input', () => {
@@ -1831,7 +1911,6 @@ function bindEvents() {
     renderSearchView();
   });
 
-  // Storage Heavy Tracks Toggle
   document.getElementById('btn-toggle-heavy-tracks').addEventListener('click', (e) => {
     const btn = e.currentTarget;
     const panel = document.getElementById('heavy-tracks-panel');
@@ -1839,7 +1918,6 @@ function bindEvents() {
     btn.classList.toggle('open', !isHidden);
   });
 
-  // Migration Actions
   document.getElementById('btn-export-backup').addEventListener('click', exportBackupFile);
   document.getElementById('btn-import-backup').addEventListener('click', () => {
     const input = document.getElementById('input-backup-file');
@@ -1862,7 +1940,6 @@ function bindEvents() {
     handleSingleRelinkFile(e.target.files[0]);
   });
 
-  // Shared Image Picker
   document.getElementById('input-image-picker').addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (file && state.imagePickerCallback) {
@@ -1872,7 +1949,6 @@ function bindEvents() {
     }
   });
 
-  // Mini & Fullscreen Player Controls
   document.getElementById('mini-open-trigger').addEventListener('click', openFullPlayer);
   document.getElementById('fp-grabber-zone').addEventListener('click', closeFullPlayer);
   document.getElementById('mini-btn-play').addEventListener('click', togglePlayPause);
@@ -1886,6 +1962,8 @@ function bindEvents() {
     if (state.shuffle && state.queue.length > 1) {
       state.queue = shuffleArray(state.queue, state.currentTrackId);
       state.queueIndex = 0;
+      clearPreloadedNext();
+      preloadNextTrack();
     }
     updatePlayPauseIcons();
     showToast(state.shuffle ? 'シャッフル：オン' : 'シャッフル：オフ', 1500);
@@ -1894,7 +1972,9 @@ function bindEvents() {
   document.getElementById('fp-btn-repeat').addEventListener('click', () => {
     const order = ['off', 'all', 'one'];
     state.repeatMode = order[(order.indexOf(state.repeatMode) + 1) % order.length];
+    audio.loop = state.repeatMode === 'one';
     updatePlayPauseIcons();
+    preloadNextTrack();
     const labels = { off: 'リピート：オフ', all: '全曲リピート', one: '1曲リピート' };
     showToast(labels[state.repeatMode], 1500);
   });
@@ -1908,7 +1988,6 @@ function bindEvents() {
     if (track) openPickPlaylistForTrackModal(track);
   });
 
-  // Modal Controls
   document.getElementById('modal-btn-cancel').addEventListener('click', closeModal);
   document.getElementById('modal-backdrop').addEventListener('click', (e) => {
     if (e.target.id === 'modal-backdrop') closeModal();
@@ -1922,6 +2001,7 @@ function bindEvents() {
     state.isPlaying = true;
     updatePlayPauseIcons();
     updatePositionState();
+    preloadNextTrack();
   });
   audio.addEventListener('pause', () => {
     state.isPlaying = false;
