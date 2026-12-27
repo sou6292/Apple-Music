@@ -1,6 +1,6 @@
 /* =========================================================
    Apple Music Local PWA - Complete Application Engine
-   (v7: iOS Lock-Screen Continuous Playback Fix + 5-Track Lookahead)
+   (v8: Synced Lyrics + Tap-to-Sync + iOS Lock-Screen Playback)
 ========================================================= */
 
 const DB_NAME = 'AppleMusicLocalPWA_DB';
@@ -30,6 +30,14 @@ const state = {
   repeatMode: 'off', // 'off' | 'all' | 'one'
   currentObjectUrl: null,
   currentMime: '',
+
+  // Lyrics
+  lyricsMode: false,
+  parsedLyrics: { mode: 'empty', lines: [] },
+  activeLyricIndex: -1,
+  userLyricsScrollUntil: 0,
+  lyricsRafId: null,
+  lrcFileCallback: null,
 
   // UI & Relink
   singleRelinkTargetId: null,
@@ -125,6 +133,14 @@ function formatTime(sec) {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+function formatLrcTime(sec) {
+  const safe = Number.isFinite(sec) && sec > 0 ? sec : 0;
+  const m = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
+  const cs = Math.floor((safe - Math.floor(safe)) * 100);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
 }
 
 function formatBytes(bytes) {
@@ -384,6 +400,241 @@ function updateDynamicMeshColors(artworkDataUrl) {
 }
 
 /* =========================================================
+   4.5. Synced & Plain Lyrics Engine (LRC + Plain Text)
+========================================================= */
+function parseLyrics(rawText) {
+  const normalized = (rawText || '').replace(/\r\n?/g, '\n').trim();
+  if (!normalized) {
+    return { mode: 'empty', lines: [] };
+  }
+
+  const rawLines = normalized.split('\n');
+  const timeTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  const metaTagRegex = /^\[(ti|ar|al|au|length|by|re|ve):.*\]$/i;
+  const offsetRegex = /^\[offset:\s*([+-]?\d+)\s*\]$/i;
+
+  let offsetSec = 0;
+  const syncedLines = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    const offsetMatch = trimmed.match(offsetRegex);
+    if (offsetMatch) {
+      offsetSec = parseInt(offsetMatch[1], 10) / 1000;
+      continue;
+    }
+    if (metaTagRegex.test(trimmed)) continue;
+
+    timeTagRegex.lastIndex = 0;
+    const timestamps = [];
+    let m;
+    while ((m = timeTagRegex.exec(rawLine)) !== null) {
+      const mins = parseInt(m[1], 10);
+      const secs = parseInt(m[2], 10);
+      const fracStr = m[3] || '0';
+      const frac = fracStr.length === 3
+        ? parseInt(fracStr, 10) / 1000
+        : fracStr.length === 2
+          ? parseInt(fracStr, 10) / 100
+          : parseInt(fracStr, 10) / 10;
+      timestamps.push(Math.max(0, mins * 60 + secs + frac - offsetSec));
+    }
+
+    if (timestamps.length > 0) {
+      const text = rawLine.replace(timeTagRegex, '').trim();
+      for (const t of timestamps) {
+        syncedLines.push({
+          time: t,
+          text: text || '• • •',
+          isBreak: !text,
+        });
+      }
+    }
+  }
+
+  if (syncedLines.length > 0) {
+    syncedLines.sort((a, b) => a.time - b.time);
+    return { mode: 'synced', lines: syncedLines };
+  }
+
+  const plainLines = rawLines.map((line) => ({
+    time: null,
+    text: line.trim(),
+    isBreak: false,
+  }));
+
+  return { mode: 'plain', lines: plainLines };
+}
+
+function renderFullPlayerLyrics(track) {
+  const miniTitle = document.getElementById('fp-lyrics-mini-title');
+  const miniArtist = document.getElementById('fp-lyrics-mini-artist');
+  const miniImg = document.getElementById('fp-lyrics-mini-art-img');
+  const miniPh = document.getElementById('fp-lyrics-mini-art-ph');
+  const scrollEl = document.getElementById('fp-lyrics-scroll');
+  const emptyEl = document.getElementById('fp-lyrics-empty');
+  const lyricsBtn = document.getElementById('fp-btn-lyrics');
+
+  if (!track || !scrollEl || !emptyEl) return;
+
+  miniTitle.textContent = track.title;
+  miniArtist.textContent = track.artist;
+  if (track.artwork) {
+    miniImg.src = track.artwork;
+    miniImg.classList.remove('hidden');
+    miniPh.classList.add('hidden');
+  } else {
+    miniImg.classList.add('hidden');
+    miniPh.classList.remove('hidden');
+  }
+
+  const parsed = parseLyrics(track.lyrics || '');
+  state.parsedLyrics = parsed;
+  state.activeLyricIndex = -1;
+  state.userLyricsScrollUntil = 0;
+
+  if (lyricsBtn) {
+    lyricsBtn.classList.toggle('has-lyrics', parsed.mode !== 'empty');
+  }
+
+  scrollEl.innerHTML = '';
+
+  if (parsed.mode === 'empty') {
+    scrollEl.classList.add('hidden');
+    emptyEl.classList.remove('hidden');
+    return;
+  }
+
+  emptyEl.classList.add('hidden');
+  scrollEl.classList.remove('hidden');
+  scrollEl.classList.toggle('is-plain', parsed.mode === 'plain');
+  scrollEl.scrollTop = 0;
+
+  if (parsed.mode === 'synced') {
+    parsed.lines.forEach((line, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `lyric-line${line.isBreak ? ' is-break' : ''}`;
+      btn.dataset.lyricIdx = String(idx);
+      btn.textContent = line.text;
+      btn.addEventListener('click', () => {
+        if (!audio) return;
+        state.userLyricsScrollUntil = 0;
+        audio.currentTime = line.time;
+        updatePositionState();
+        syncActiveLyricLine(true);
+        if (audio.paused && state.currentTrackId) {
+          audio.play().catch(() => {});
+        }
+      });
+      scrollEl.appendChild(btn);
+    });
+    syncActiveLyricLine(true);
+  } else {
+    parsed.lines.forEach((line) => {
+      const div = document.createElement('div');
+      if (!line.text) {
+        div.className = 'lyric-line is-plain-gap';
+      } else {
+        div.className = 'lyric-line is-plain-line';
+        div.textContent = line.text;
+      }
+      scrollEl.appendChild(div);
+    });
+  }
+}
+
+function syncActiveLyricLine(forceScroll = false) {
+  if (state.parsedLyrics.mode !== 'synced' || !audio) return;
+  const lines = state.parsedLyrics.lines;
+  if (!lines.length) return;
+
+  const cur = (audio.currentTime || 0) + 0.08;
+  let newIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].time <= cur) {
+      newIdx = i;
+    } else {
+      break;
+    }
+  }
+
+  if (newIdx === state.activeLyricIndex && !forceScroll) return;
+  state.activeLyricIndex = newIdx;
+
+  const scrollEl = document.getElementById('fp-lyrics-scroll');
+  if (!scrollEl) return;
+
+  const nodes = scrollEl.querySelectorAll('.lyric-line');
+  let activeNode = null;
+  nodes.forEach((node, idx) => {
+    const isActive = idx === newIdx;
+    const isPast = newIdx >= 0 && idx < newIdx;
+    node.classList.toggle('is-active', isActive);
+    node.classList.toggle('is-past', isPast);
+    if (isActive) activeNode = node;
+  });
+
+  if (activeNode && (forceScroll || Date.now() > state.userLyricsScrollUntil)) {
+    const targetTop = Math.max(
+      0,
+      activeNode.offsetTop - scrollEl.clientHeight * 0.34
+    );
+    scrollEl.scrollTo({
+      top: targetTop,
+      behavior: forceScroll ? 'auto' : 'smooth',
+    });
+  }
+}
+
+function startLyricsSyncLoop() {
+  if (state.lyricsRafId) return;
+  const fp = document.getElementById('full-player');
+  if (!fp || !fp.classList.contains('open') || !state.lyricsMode || !state.isPlaying) return;
+
+  const tick = () => {
+    const isOpen = fp.classList.contains('open');
+    if (!isOpen || !state.lyricsMode || !state.isPlaying) {
+      state.lyricsRafId = null;
+      return;
+    }
+    syncActiveLyricLine(false);
+    state.lyricsRafId = requestAnimationFrame(tick);
+  };
+  state.lyricsRafId = requestAnimationFrame(tick);
+}
+
+function stopLyricsSyncLoop() {
+  if (state.lyricsRafId) {
+    cancelAnimationFrame(state.lyricsRafId);
+    state.lyricsRafId = null;
+  }
+}
+
+function toggleLyricsMode(forceValue = null) {
+  state.lyricsMode = typeof forceValue === 'boolean' ? forceValue : !state.lyricsMode;
+  const fp = document.getElementById('full-player');
+  const btn = document.getElementById('fp-btn-lyrics');
+  if (fp) fp.classList.toggle('lyrics-mode', state.lyricsMode);
+  if (btn) btn.classList.toggle('active', state.lyricsMode);
+
+  if (state.lyricsMode) {
+    const track = getTrackById(state.currentTrackId);
+    if (track) renderFullPlayerLyrics(track);
+    requestAnimationFrame(() => {
+      syncActiveLyricLine(true);
+      startLyricsSyncLoop();
+    });
+  } else {
+    stopLyricsSyncLoop();
+    requestAnimationFrame(() => {
+      applyMarqueeIfOverflow('fp-title-marquee', 'fp-title');
+      applyMarqueeIfOverflow('fp-artist-marquee', 'fp-artist');
+    });
+  }
+}
+
+/* =========================================================
    5. Clean Audio Element, URL LRU Cache & Synchronous Playback
 ========================================================= */
 function createCleanAudioElement() {
@@ -550,6 +801,7 @@ function startPlaybackWithEntrySync(track, entry) {
         updateMediaSession(track);
         updatePositionState();
         preloadNeighbors();
+        startLyricsSyncLoop();
       })
       .catch((err) => {
         state.isTransitioning = false;
@@ -567,6 +819,7 @@ function startPlaybackWithEntrySync(track, entry) {
     updateMediaSession(track);
     updatePositionState();
     preloadNeighbors();
+    startLyricsSyncLoop();
   }
 }
 
@@ -718,6 +971,7 @@ function playPrev() {
   if (!state.queue.length) return;
   if (audio.currentTime > 3) {
     audio.currentTime = 0;
+    syncActiveLyricLine(true);
     return;
   }
   state.isTransitioning = true;
@@ -765,6 +1019,7 @@ function updateMediaSession(track) {
     if (details.seekTime != null && Number.isFinite(audio.duration)) {
       audio.currentTime = Math.max(0, Math.min(audio.duration, details.seekTime));
       updatePositionState();
+      syncActiveLyricLine(true);
     }
   });
 }
@@ -816,6 +1071,8 @@ function updatePlayerVisuals(track) {
   }
 
   updateDynamicMeshColors(track.artwork);
+  renderFullPlayerLyrics(track);
+
   requestAnimationFrame(() => {
     applyMarqueeIfOverflow('fp-title-marquee', 'fp-title');
     applyMarqueeIfOverflow('fp-artist-marquee', 'fp-artist');
@@ -867,7 +1124,7 @@ function renderTrackHighlightStates() {
 }
 
 /* =========================================================
-   5.5. Built-in Version & Audio Diagnostic Card (v7)
+   5.5. Built-in Version & Audio Diagnostic Card (v8)
 ========================================================= */
 function mountAudioDiagnosticCard() {
   const manageView = document.getElementById('view-manage');
@@ -877,9 +1134,9 @@ function mountAudioDiagnosticCard() {
   card.id = 'audio-diag-card';
   card.className = 'ios-card';
   card.innerHTML = `
-    <div class="card-badge">アプリ状態（v7）</div>
+    <div class="card-badge">アプリ状態（v8）</div>
     <h3 class="migration-title">音声エンジン診断</h3>
-    <p class="migration-desc">v7（ロック画面連続再生・5曲先読み・プレイリスト並び替え対応）で動作中です。</p>
+    <p class="migration-desc">v8（同期歌詞・タップ同期・ロック画面連続再生・5曲先読み対応）で動作中です。</p>
     <div style="display:flex;flex-direction:column;gap:10px;">
       <button class="secondary-action-btn full-width" id="btn-diag-beep">テスト音（ピッ）を鳴らす</button>
       <button class="secondary-action-btn full-width" id="btn-diag-native">選択中の曲を標準プレイヤーで確認</button>
@@ -966,6 +1223,7 @@ async function handleImportAudioFiles(files) {
       album: meta.album,
       artwork: meta.artwork,
       artworkBytes,
+      lyrics: '',
       fileName: file.name,
       fileSize: audioRecord.size || file.size,
       duration,
@@ -996,6 +1254,7 @@ async function updateStorageView() {
       audioBytes += t.fileSize || 0;
     }
     metaArtBytes += t.artworkBytes || estimateStringBytes(t.artwork);
+    metaArtBytes += estimateStringBytes(t.lyrics || '');
     metaArtBytes += estimateStringBytes(JSON.stringify({
       title: t.title, artist: t.artist, album: t.album, fileName: t.fileName
     }));
@@ -1100,7 +1359,7 @@ function renderHeavyTracksList() {
 function exportBackupFile() {
   const payload = {
     app: 'AppleMusicLocalPWA',
-    version: 3,
+    version: 4,
     exportedAt: new Date().toISOString(),
     tracks: state.tracks.map((t) => ({
       id: t.id,
@@ -1109,6 +1368,7 @@ function exportBackupFile() {
       album: t.album,
       artwork: t.artwork || '',
       artworkBytes: t.artworkBytes || 0,
+      lyrics: t.lyrics || '',
       fileName: t.fileName || '',
       fileSize: t.fileSize || 0,
       duration: t.duration || 0,
@@ -1158,6 +1418,7 @@ async function handleImportBackupFile(file) {
       );
       const trackObj = {
         ...incoming,
+        lyrics: incoming.lyrics || (existing && existing.lyrics) || '',
         hasAudio: hasValidAudio,
       };
       await dbPut(STORE_TRACKS, trackObj);
@@ -1861,21 +2122,31 @@ function switchTab(tabName) {
 }
 
 /* =========================================================
-   12. Modals (Track Edit, Playlist Create/Add, Actions)
+   12. Modals (Track Edit, Lyrics Editor & Tap-Sync, Playlists)
 ========================================================= */
 let modalDoneHandler = null;
+let modalCloseCleanup = null;
 
-function openModal({ title, bodyHtml, doneLabel = '完了', showDone = true, onDone = null }) {
+function openModal({ title, bodyHtml, doneLabel = '完了', showDone = true, onDone = null, onClose = null }) {
+  if (modalCloseCleanup) {
+    try { modalCloseCleanup(); } catch {}
+    modalCloseCleanup = null;
+  }
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml;
   const doneBtn = document.getElementById('modal-btn-done');
   doneBtn.textContent = doneLabel;
   doneBtn.classList.toggle('hidden', !showDone);
   modalDoneHandler = onDone;
+  modalCloseCleanup = onClose;
   document.getElementById('modal-backdrop').classList.remove('hidden');
 }
 
 function closeModal() {
+  if (modalCloseCleanup) {
+    try { modalCloseCleanup(); } catch {}
+    modalCloseCleanup = null;
+  }
   document.getElementById('modal-backdrop').classList.add('hidden');
   modalDoneHandler = null;
 }
@@ -1887,6 +2158,7 @@ function openTrackActionModal(track) {
     bodyHtml: `
       <div class="modal-action-list">
         <button class="modal-action-item" id="act-add-pl">プレイリストに追加</button>
+        <button class="modal-action-item" id="act-edit-lyrics">歌詞を編集・同期</button>
         <button class="modal-action-item" id="act-edit-track">曲情報・ジャケットを編集</button>
         <button class="modal-action-item danger" id="act-delete-track">ライブラリから削除</button>
       </div>
@@ -1896,6 +2168,10 @@ function openTrackActionModal(track) {
     closeModal();
     openPickPlaylistForTrackModal(track);
   };
+  document.getElementById('act-edit-lyrics').onclick = () => {
+    closeModal();
+    openLyricsEditorModal(track);
+  };
   document.getElementById('act-edit-track').onclick = () => {
     closeModal();
     openEditTrackModal(track);
@@ -1904,6 +2180,260 @@ function openTrackActionModal(track) {
     closeModal();
     await deleteTrackCompletely(track.id);
   };
+}
+
+function openLyricsEditorModal(track) {
+  let activePane = 'text'; // 'text' | 'sync'
+  let syncItems = [];
+  let syncCursor = 0;
+  let clockTimer = null;
+
+  const parseRawToSyncItems = (raw) => {
+    const lines = (raw || '').replace(/\r\n?/g, '\n').split('\n');
+    const tagRe = /^\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]\s*/;
+    const out = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^\[(ti|ar|al|au|length|by|re|ve|offset):.*\]$/i.test(trimmed)) continue;
+      const m = trimmed.match(tagRe);
+      if (m) {
+        const mins = parseInt(m[1], 10);
+        const secs = parseInt(m[2], 10);
+        const fracStr = m[3] || '0';
+        const frac = fracStr.length === 3
+          ? parseInt(fracStr, 10) / 1000
+          : fracStr.length === 2
+            ? parseInt(fracStr, 10) / 100
+            : parseInt(fracStr, 10) / 10;
+        const text = trimmed.replace(/\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g, '').trim();
+        out.push({ time: mins * 60 + secs + frac, text: text || '• • •' });
+      } else {
+        out.push({ time: null, text: trimmed });
+      }
+    }
+    return out;
+  };
+
+  const serializeSyncItemsToLrc = (items) => {
+    return items
+      .map((item) => {
+        const cleanText = item.text === '• • •' ? '' : item.text;
+        if (item.time !== null && Number.isFinite(item.time)) {
+          return `[${formatLrcTime(item.time)}]${cleanText ? ' ' + cleanText : ''}`;
+        }
+        return cleanText;
+      })
+      .join('\n');
+  };
+
+  openModal({
+    title: `歌詞：${track.title}`,
+    doneLabel: '保存',
+    bodyHtml: `
+      <div class="lyrics-mode-tabs">
+        <button type="button" class="lyrics-mode-tab active" id="tab-lyrics-text">テキスト編集</button>
+        <button type="button" class="lyrics-mode-tab" id="tab-lyrics-sync">タップで簡単同期</button>
+      </div>
+
+      <!-- Pane 1: Text Editor -->
+      <div id="pane-lyrics-text" class="lyrics-pane">
+        <div class="lyrics-toolbar-row">
+          <button type="button" class="lyrics-mini-btn accent" id="btn-import-lrc">.lrc / .txt 読込</button>
+          <button type="button" class="lyrics-mini-btn" id="btn-clear-lyrics">クリア</button>
+        </div>
+        <textarea id="lyrics-textarea" class="lyrics-textarea" placeholder="ここに歌詞を貼り付けてください。&#10;&#10;時間付き（LRC形式）もそのまま使えます：&#10;[00:12.50] 最初のフレーズ&#10;[00:18.20] 次のフレーズ"></textarea>
+        <p class="lyrics-help-note">普通の歌詞を貼ってから上の「タップで簡単同期」を開くと、曲を流しながらボタンひとつで同期歌詞を作れます。</p>
+      </div>
+
+      <!-- Pane 2: Tap-to-Sync Studio -->
+      <div id="pane-lyrics-sync" class="lyrics-pane hidden">
+        <div class="sync-transport-bar">
+          <div class="sync-transport-btns">
+            <button type="button" class="lyrics-mini-btn accent" id="btn-sync-play">再生 / 一時停止</button>
+            <button type="button" class="lyrics-mini-btn" id="btn-sync-back3">-3秒</button>
+            <button type="button" class="lyrics-mini-btn" id="btn-sync-reset">時刻リセット</button>
+          </div>
+          <span class="sync-time-readout" id="sync-time-readout">00:00.00</span>
+        </div>
+        <div class="sync-lines-box" id="sync-lines-box"></div>
+        <div class="sync-action-row">
+          <button type="button" class="sync-undo-btn" id="btn-sync-undo">1行戻す</button>
+          <button type="button" class="sync-stamp-btn" id="btn-sync-stamp">この行をタイミング記録</button>
+        </div>
+        <p class="lyrics-help-note">歌い出しに合わせて赤いボタンをタップ。行をタップするとその行からやり直せます。</p>
+      </div>
+    `,
+    onDone: async () => {
+      const ta = document.getElementById('lyrics-textarea');
+      const finalLyrics = activePane === 'sync'
+        ? serializeSyncItemsToLrc(syncItems).trim()
+        : (ta ? ta.value.trim() : '');
+
+      track.lyrics = finalLyrics;
+      await dbPut(STORE_TRACKS, track);
+      if (state.currentTrackId === track.id) {
+        renderFullPlayerLyrics(track);
+        syncActiveLyricLine(true);
+      }
+      updateStorageView();
+      closeModal();
+      showToast(finalLyrics ? '歌詞を保存しました' : '歌詞を削除しました');
+    },
+    onClose: () => {
+      if (clockTimer) {
+        clearInterval(clockTimer);
+        clockTimer = null;
+      }
+    },
+  });
+
+  const ta = document.getElementById('lyrics-textarea');
+  const tabText = document.getElementById('tab-lyrics-text');
+  const tabSync = document.getElementById('tab-lyrics-sync');
+  const paneText = document.getElementById('pane-lyrics-text');
+  const paneSync = document.getElementById('pane-lyrics-sync');
+  const syncBox = document.getElementById('sync-lines-box');
+  const timeReadout = document.getElementById('sync-time-readout');
+  const stampBtn = document.getElementById('btn-sync-stamp');
+
+  ta.value = track.lyrics || '';
+
+  const renderSyncList = () => {
+    syncBox.innerHTML = '';
+    if (!syncItems.length) {
+      syncBox.innerHTML = '<div style="padding:20px;text-align:center;font-size:13px;color:var(--text-secondary);">先に「テキスト編集」に歌詞を貼り付けてください</div>';
+      stampBtn.disabled = true;
+      stampBtn.style.opacity = '0.5';
+      return;
+    }
+
+    stampBtn.disabled = false;
+    stampBtn.style.opacity = '1';
+
+    syncItems.forEach((item, idx) => {
+      const row = document.createElement('div');
+      const isCursor = idx === syncCursor;
+      const isStamped = item.time !== null;
+      row.className = `sync-line-row${isCursor ? ' is-cursor' : ''}${isStamped ? ' is-stamped' : ''}`;
+      row.innerHTML = `
+        <span class="sync-line-badge">${isStamped ? formatLrcTime(item.time) : '未設定'}</span>
+        <span class="sync-line-text">${escapeHtml(item.text)}</span>
+      `;
+      row.addEventListener('click', () => {
+        syncCursor = idx;
+        renderSyncList();
+      });
+      syncBox.appendChild(row);
+    });
+
+    const curRow = syncBox.querySelector('.sync-line-row.is-cursor');
+    if (curRow) {
+      const targetTop = Math.max(0, curRow.offsetTop - syncBox.clientHeight * 0.32);
+      syncBox.scrollTo({ top: targetTop, behavior: 'smooth' });
+    }
+  };
+
+  const ensureThisTrackLoaded = () => {
+    if (state.currentTrackId === track.id) return true;
+    const allIds = state.tracks.map((t) => t.id);
+    playTrackFromList(track.id, allIds, false);
+    return false;
+  };
+
+  const switchEditorPane = (nextPane) => {
+    if (nextPane === activePane) return;
+    if (nextPane === 'sync') {
+      syncItems = parseRawToSyncItems(ta.value);
+      const firstUnstamped = syncItems.findIndex((item) => item.time === null);
+      syncCursor = firstUnstamped >= 0 ? firstUnstamped : 0;
+      renderSyncList();
+    } else {
+      if (syncItems.length) {
+        ta.value = serializeSyncItemsToLrc(syncItems);
+      }
+    }
+    activePane = nextPane;
+    tabText.classList.toggle('active', activePane === 'text');
+    tabSync.classList.toggle('active', activePane === 'sync');
+    paneText.classList.toggle('hidden', activePane !== 'text');
+    paneSync.classList.toggle('hidden', activePane !== 'sync');
+  };
+
+  tabText.addEventListener('click', () => switchEditorPane('text'));
+  tabSync.addEventListener('click', () => switchEditorPane('sync'));
+
+  document.getElementById('btn-clear-lyrics').addEventListener('click', () => {
+    ta.value = '';
+    ta.focus();
+  });
+
+  document.getElementById('btn-import-lrc').addEventListener('click', () => {
+    state.lrcFileCallback = (text) => {
+      ta.value = text;
+      showToast('歌詞ファイルを読み込みました');
+    };
+    const input = document.getElementById('input-lrc-file');
+    input.value = '';
+    input.click();
+  });
+
+  document.getElementById('btn-sync-play').addEventListener('click', () => {
+    const alreadyLoaded = ensureThisTrackLoaded();
+    if (alreadyLoaded) togglePlayPause();
+  });
+
+  document.getElementById('btn-sync-back3').addEventListener('click', () => {
+    if (state.currentTrackId !== track.id) return;
+    audio.currentTime = Math.max(0, (audio.currentTime || 0) - 3);
+    updatePositionState();
+  });
+
+  document.getElementById('btn-sync-reset').addEventListener('click', () => {
+    syncItems.forEach((item) => { item.time = null; });
+    syncCursor = 0;
+    if (state.currentTrackId === track.id) {
+      audio.currentTime = 0;
+    }
+    renderSyncList();
+    showToast('タイミングをリセットしました', 1600);
+  });
+
+  document.getElementById('btn-sync-undo').addEventListener('click', () => {
+    if (!syncItems.length) return;
+    const target = Math.max(0, syncCursor - 1);
+    syncItems[target].time = null;
+    syncCursor = target;
+    renderSyncList();
+  });
+
+  stampBtn.addEventListener('click', () => {
+    if (!syncItems.length) return;
+    if (state.currentTrackId !== track.id) {
+      ensureThisTrackLoaded();
+    } else if (audio.paused) {
+      audio.play().catch(() => {});
+    }
+
+    if (syncCursor >= syncItems.length) {
+      showToast('すべての行を記録済みです。「保存」を押してください');
+      return;
+    }
+
+    syncItems[syncCursor].time = Math.max(0, audio.currentTime || 0);
+    syncCursor++;
+    renderSyncList();
+
+    if (syncCursor >= syncItems.length) {
+      showToast('最後の行まで記録しました！右上の「保存」を押してください', 3000);
+    }
+  });
+
+  clockTimer = setInterval(() => {
+    if (!timeReadout) return;
+    const t = state.currentTrackId === track.id ? (audio.currentTime || 0) : 0;
+    timeReadout.textContent = formatLrcTime(t);
+  }, 60);
 }
 
 function openEditTrackModal(track) {
@@ -2146,6 +2676,10 @@ function openFullPlayer() {
   requestAnimationFrame(() => {
     applyMarqueeIfOverflow('fp-title-marquee', 'fp-title');
     applyMarqueeIfOverflow('fp-artist-marquee', 'fp-artist');
+    if (state.lyricsMode) {
+      syncActiveLyricLine(true);
+      startLyricsSyncLoop();
+    }
   });
 }
 
@@ -2154,19 +2688,33 @@ function closeFullPlayer() {
   fp.classList.remove('open', 'dragging');
   fp.style.transform = '';
   fp.setAttribute('aria-hidden', 'true');
+  stopLyricsSyncLoop();
 }
 
 function setupFullPlayerGestures() {
   const fp = document.getElementById('full-player');
   const seekSection = document.getElementById('fp-seek-section');
   const seekTrack = document.getElementById('fp-seek-track');
+  const lyricsScroll = document.getElementById('fp-lyrics-scroll');
 
   let startY = 0;
   let currentDy = 0;
   let swipeActive = false;
 
+  if (lyricsScroll) {
+    const pauseAutoScroll = () => {
+      state.userLyricsScrollUntil = Date.now() + 4000;
+    };
+    lyricsScroll.addEventListener('touchstart', pauseAutoScroll, { passive: true });
+    lyricsScroll.addEventListener('wheel', pauseAutoScroll, { passive: true });
+  }
+
   fp.addEventListener('touchstart', (e) => {
-    if (e.target.closest('#fp-seek-section') || e.target.closest('button')) return;
+    if (
+      e.target.closest('#fp-seek-section') ||
+      e.target.closest('#fp-lyrics-stage') ||
+      e.target.closest('button')
+    ) return;
     startY = e.touches[0].clientY;
     currentDy = 0;
     swipeActive = true;
@@ -2204,6 +2752,8 @@ function setupFullPlayerGestures() {
       if (commit) {
         audio.currentTime = targetTime;
         updatePositionState();
+        state.userLyricsScrollUntil = 0;
+        syncActiveLyricLine(true);
       }
     }
   };
@@ -2273,8 +2823,11 @@ function bindEvents() {
   }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
-    if (state.isPlaying) {
+    if (document.hidden) {
+      stopLyricsSyncLoop();
+    } else if (state.isPlaying) {
       preloadNeighbors();
+      startLyricsSyncLoop();
     }
   });
 
@@ -2405,6 +2958,15 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('input-lrc-file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (file && state.lrcFileCallback) {
+      const text = await file.text();
+      state.lrcFileCallback(text);
+      state.lrcFileCallback = null;
+    }
+  });
+
   document.getElementById('mini-open-trigger').addEventListener('click', openFullPlayer);
   document.getElementById('fp-grabber-zone').addEventListener('click', closeFullPlayer);
   document.getElementById('mini-btn-play').addEventListener('click', togglePlayPause);
@@ -2412,6 +2974,15 @@ function bindEvents() {
   document.getElementById('fp-btn-play').addEventListener('click', togglePlayPause);
   document.getElementById('fp-btn-next').addEventListener('click', () => playNext(false));
   document.getElementById('fp-btn-prev').addEventListener('click', playPrev);
+
+  document.getElementById('fp-btn-lyrics').addEventListener('click', () => toggleLyricsMode());
+
+  const openCurrentTrackLyrics = () => {
+    const track = getTrackById(state.currentTrackId);
+    if (track) openLyricsEditorModal(track);
+  };
+  document.getElementById('fp-btn-edit-lyrics').addEventListener('click', openCurrentTrackLyrics);
+  document.getElementById('fp-btn-add-lyrics-empty').addEventListener('click', openCurrentTrackLyrics);
 
   document.getElementById('fp-btn-shuffle').addEventListener('click', () => {
     state.shuffle = !state.shuffle;
@@ -2458,6 +3029,7 @@ function bindEvents() {
     updatePlayPauseIcons();
     updatePositionState();
     preloadNeighbors();
+    startLyricsSyncLoop();
   });
   audio.addEventListener('canplay', () => {
     if (state.isTransitioning && audio.paused) {
@@ -2465,10 +3037,14 @@ function bindEvents() {
     }
   });
   audio.addEventListener('durationchange', updatePositionState);
+  audio.addEventListener('seeked', () => {
+    syncActiveLyricLine(true);
+  });
   audio.addEventListener('pause', () => {
     // Keep iOS background audio session alive during track-end / track-switch
     if (state.isTransitioning || audio.ended) return;
     state.isPlaying = false;
+    stopLyricsSyncLoop();
     updatePlayPauseIcons();
   });
   audio.addEventListener('ended', () => {
@@ -2490,6 +3066,10 @@ function bindEvents() {
       document.getElementById('fp-seek-fill').style.width = `${(cur / dur) * 100}%`;
       document.getElementById('fp-time-current').textContent = formatTime(cur);
       document.getElementById('fp-time-remaining').textContent = `-${formatTime(Math.max(0, dur - cur))}`;
+
+      if (state.lyricsMode) {
+        syncActiveLyricLine(false);
+      }
 
       // Pre-end handoff while screen is locked / in background so iOS never suspends the session
       if (
