@@ -13,6 +13,501 @@
   <link id="apple-touch-icon-link" rel="apple-touch-icon" href="">
   <link rel="stylesheet" href="./style.css">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jsmediatags/3.9.5/jsmediatags.min.js" defer></script>
+  <style>
+    /* =========================================================
+       Apple Music風 同期歌詞ビュー & タップ同期エディタ (v8)
+    ========================================================= */
+    #full-player.lyrics-mode .fp-content {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    #full-player.lyrics-mode .fp-artwork-stage,
+    #full-player.lyrics-mode .fp-info-row {
+      display: none !important;
+    }
+
+    .fp-lyrics-mini-header {
+      display: none;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 2px 12px;
+      flex-shrink: 0;
+    }
+
+    #full-player.lyrics-mode .fp-lyrics-mini-header {
+      display: flex;
+    }
+
+    .fp-lyrics-mini-art {
+      width: 48px;
+      height: 48px;
+      border-radius: 9px;
+      overflow: hidden;
+      flex-shrink: 0;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+      background: rgba(255, 255, 255, 0.12);
+    }
+
+    .fp-lyrics-mini-art img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .fp-lyrics-mini-text {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .fp-lyrics-mini-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: rgba(255, 255, 255, 0.96);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      line-height: 1.25;
+    }
+
+    .fp-lyrics-mini-artist {
+      font-size: 14px;
+      color: rgba(255, 255, 255, 0.68);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+
+    .fp-lyrics-edit-pill {
+      flex-shrink: 0;
+      border: none;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.16);
+      color: rgba(255, 255, 255, 0.94);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .fp-lyrics-edit-pill:active {
+      background: rgba(255, 255, 255, 0.28);
+    }
+
+    .fp-lyrics-edit-pill svg {
+      width: 14px;
+      height: 14px;
+    }
+
+    .fp-lyrics-stage {
+      display: none;
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      flex-direction: column;
+      margin: 0 -8px 8px;
+      overflow: hidden;
+    }
+
+    #full-player.lyrics-mode .fp-lyrics-stage {
+      display: flex;
+    }
+
+    .fp-lyrics-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      padding: 34% 10px 44%;
+      scrollbar-width: none;
+      -webkit-mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 1) 12%,
+        rgba(0, 0, 0, 1) 86%,
+        transparent 100%
+      );
+      mask-image: linear-gradient(
+        to bottom,
+        transparent 0%,
+        rgba(0, 0, 0, 1) 12%,
+        rgba(0, 0, 0, 1) 86%,
+        transparent 100%
+      );
+    }
+
+    .fp-lyrics-scroll.is-plain {
+      padding-top: 24px;
+      padding-bottom: 48px;
+    }
+
+    .fp-lyrics-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    .fp-lyrics-scroll.hidden,
+    .fp-lyrics-empty.hidden,
+    .lyrics-pane.hidden {
+      display: none !important;
+    }
+
+    .lyric-line {
+      width: 100%;
+      border: none;
+      background: transparent;
+      text-align: left;
+      padding: 11px 6px;
+      font-size: 25px;
+      font-weight: 700;
+      line-height: 1.38;
+      letter-spacing: -0.01em;
+      color: rgba(255, 255, 255, 0.42);
+      transform-origin: left center;
+      transform: scale(0.97);
+      transition: color 0.28s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease;
+      cursor: pointer;
+      word-break: break-word;
+      -webkit-tap-highlight-color: transparent;
+      display: block;
+    }
+
+    .lyric-line.is-past {
+      color: rgba(255, 255, 255, 0.32);
+    }
+
+    .lyric-line.is-active {
+      color: #ffffff;
+      transform: scale(1.03);
+      text-shadow: 0 2px 18px rgba(0, 0, 0, 0.28);
+    }
+
+    .lyric-line.is-break {
+      font-size: 20px;
+      letter-spacing: 0.35em;
+      padding: 8px 6px;
+      opacity: 0.45;
+    }
+
+    .lyric-line.is-break.is-active {
+      opacity: 0.95;
+    }
+
+    .lyric-line.is-plain-line {
+      font-size: 21px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.9);
+      transform: none;
+      padding: 7px 6px;
+      cursor: default;
+    }
+
+    .lyric-line.is-plain-gap {
+      height: 16px;
+      padding: 0;
+      cursor: default;
+    }
+
+    .fp-lyrics-empty {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px 20px;
+      color: rgba(255, 255, 255, 0.82);
+    }
+
+    .fp-lyrics-empty-icon {
+      width: 52px;
+      height: 52px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.14);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+
+    .fp-lyrics-empty-icon svg {
+      width: 26px;
+      height: 26px;
+      color: rgba(255, 255, 255, 0.9);
+    }
+
+    .fp-lyrics-empty h4 {
+      margin: 0 0 6px;
+      font-size: 17px;
+      font-weight: 700;
+      color: #ffffff;
+    }
+
+    .fp-lyrics-empty p {
+      margin: 0 0 18px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: rgba(255, 255, 255, 0.68);
+      max-width: 260px;
+    }
+
+    .fp-lyrics-add-btn {
+      border: none;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.22);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 600;
+      padding: 11px 20px;
+      cursor: pointer;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+
+    .fp-lyrics-add-btn:active {
+      background: rgba(255, 255, 255, 0.34);
+    }
+
+    #fp-btn-lyrics {
+      position: relative;
+    }
+
+    #fp-btn-lyrics.has-lyrics::after {
+      content: "";
+      position: absolute;
+      bottom: 2px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.85);
+    }
+
+    #fp-btn-lyrics.active {
+      background: rgba(255, 255, 255, 0.92) !important;
+      color: #1c1c1e !important;
+      border-radius: 10px;
+    }
+
+    #fp-btn-lyrics.active::after {
+      display: none;
+    }
+
+    /* 歌詞エディタ & タップ同期モーダル */
+    .lyrics-mode-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: rgba(120, 120, 128, 0.14);
+      margin-bottom: 12px;
+    }
+
+    .lyrics-mode-tab {
+      border: none;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-secondary, #6e6e73);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease;
+    }
+
+    .lyrics-mode-tab.active {
+      background: var(--bg-primary, #ffffff);
+      color: var(--text-primary, #1c1c1e);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    }
+
+    .lyrics-toolbar-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .lyrics-mini-btn {
+      border: none;
+      border-radius: 999px;
+      background: rgba(120, 120, 128, 0.14);
+      color: var(--text-primary, #1c1c1e);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+
+    .lyrics-mini-btn.accent {
+      background: rgba(250, 36, 60, 0.12);
+      color: #fa243c;
+    }
+
+    .lyrics-textarea {
+      width: 100%;
+      min-height: 220px;
+      max-height: 46vh;
+      box-sizing: border-box;
+      border-radius: 12px;
+      border: 1px solid rgba(120, 120, 128, 0.24);
+      background: var(--surface, rgba(120, 120, 128, 0.08));
+      color: var(--text-primary, #1c1c1e);
+      padding: 12px;
+      font-size: 14px;
+      line-height: 1.6;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", monospace;
+      resize: vertical;
+    }
+
+    .lyrics-help-note {
+      margin: 8px 2px 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-secondary, #6e6e73);
+    }
+
+    .sync-transport-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(120, 120, 128, 0.12);
+      margin-bottom: 10px;
+    }
+
+    .sync-transport-btns {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sync-time-readout {
+      font-variant-numeric: tabular-nums;
+      font-size: 14px;
+      font-weight: 700;
+      color: #fa243c;
+    }
+
+    .sync-lines-box {
+      max-height: 36vh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      border-radius: 12px;
+      border: 1px solid rgba(120, 120, 128, 0.18);
+      background: var(--surface, rgba(120, 120, 128, 0.05));
+      margin-bottom: 10px;
+    }
+
+    .sync-line-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-bottom: 0.5px solid rgba(120, 120, 128, 0.16);
+      cursor: pointer;
+    }
+
+    .sync-line-row:last-child {
+      border-bottom: none;
+    }
+
+    .sync-line-row.is-cursor {
+      background: rgba(250, 36, 60, 0.14);
+    }
+
+    .sync-line-badge {
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: rgba(120, 120, 128, 0.16);
+      color: var(--text-secondary, #6e6e73);
+      min-width: 58px;
+      text-align: center;
+    }
+
+    .sync-line-row.is-stamped .sync-line-badge {
+      background: rgba(52, 199, 89, 0.18);
+      color: #248a3d;
+    }
+
+    .sync-line-row.is-cursor .sync-line-badge {
+      background: #fa243c;
+      color: #ffffff;
+    }
+
+    .sync-line-text {
+      flex: 1;
+      min-width: 0;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-primary, #1c1c1e);
+      word-break: break-word;
+    }
+
+    .sync-action-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 8px;
+    }
+
+    .sync-stamp-btn {
+      border: none;
+      border-radius: 14px;
+      background: #fa243c;
+      color: #ffffff;
+      font-size: 16px;
+      font-weight: 700;
+      padding: 15px 14px;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    .sync-stamp-btn:active {
+      transform: scale(0.98);
+      opacity: 0.9;
+    }
+
+    .sync-undo-btn {
+      border: none;
+      border-radius: 14px;
+      background: rgba(120, 120, 128, 0.16);
+      color: var(--text-primary, #1c1c1e);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 14px;
+      cursor: pointer;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .lyrics-mode-tab.active {
+        background: #2c2c2e;
+        color: #ffffff;
+      }
+
+      .sync-line-row.is-stamped .sync-line-badge {
+        color: #30d158;
+      }
+    }
+  </style>
 </head>
 <body>
   <div id="app">
@@ -261,7 +756,7 @@
         <div class="ios-card migration-card">
           <div class="card-badge">旧iPhoneでの準備</div>
           <h3 class="migration-title">プレイリストと曲情報をバックアップ</h3>
-          <p class="migration-desc">作成したプレイリスト構成・曲順・ジャケット画像・曲情報を1つのバックアップファイルにまとめます。</p>
+          <p class="migration-desc">作成したプレイリスト構成・曲順・ジャケット画像・歌詞・曲情報を1つのバックアップファイルにまとめます。</p>
           <div class="tip-box">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
             <span>音声ファイル本体は<strong>iCloud Driveの1つのフォルダ</strong>にまとめておくと、新しいiPhoneでの移行が一瞬で終わります。</span>
@@ -395,6 +890,24 @@
           <div class="fp-grabber"></div>
         </div>
 
+        <!-- Compact Header for Lyrics Mode -->
+        <div class="fp-lyrics-mini-header" id="fp-lyrics-mini-header">
+          <div class="fp-lyrics-mini-art">
+            <img id="fp-lyrics-mini-art-img" class="hidden" alt="">
+            <div id="fp-lyrics-mini-art-ph" class="art-placeholder mini">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+            </div>
+          </div>
+          <div class="fp-lyrics-mini-text">
+            <div id="fp-lyrics-mini-title" class="fp-lyrics-mini-title">曲名</div>
+            <div id="fp-lyrics-mini-artist" class="fp-lyrics-mini-artist">アーティスト</div>
+          </div>
+          <button type="button" id="fp-btn-edit-lyrics" class="fp-lyrics-edit-pill" aria-label="歌詞を編集・同期">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+            <span>編集</span>
+          </button>
+        </div>
+
         <!-- Artwork Area with Spring Animation -->
         <div class="fp-artwork-stage">
           <div class="fp-artwork-card" id="fp-artwork-card">
@@ -418,6 +931,19 @@
           <button id="fp-btn-more" class="fp-circle-btn" aria-label="曲の詳細と編集">
             <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           </button>
+        </div>
+
+        <!-- Synced / Plain Lyrics Stage -->
+        <div class="fp-lyrics-stage" id="fp-lyrics-stage">
+          <div class="fp-lyrics-scroll" id="fp-lyrics-scroll"></div>
+          <div class="fp-lyrics-empty hidden" id="fp-lyrics-empty">
+            <div class="fp-lyrics-empty-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="8" x2="16" y2="8"/><line x1="8" y1="12" x2="13" y2="12"/></svg>
+            </div>
+            <h4>歌詞がまだ登録されていません</h4>
+            <p>テキストを貼り付けて、曲を流しながらタップするだけで同期歌詞を作れます。</p>
+            <button type="button" id="fp-btn-add-lyrics-empty" class="fp-lyrics-add-btn">歌詞を登録・同期する</button>
+          </div>
         </div>
 
         <!-- Apple Music Scrubbing Seek Bar -->
@@ -445,8 +971,11 @@
           </button>
         </div>
 
-        <!-- Bottom Secondary Controls (Shuffle, Repeat, Add to Playlist) -->
+        <!-- Bottom Secondary Controls (Lyrics, Shuffle, Repeat, Add to Playlist) -->
         <div class="fp-bottom-controls">
+          <button id="fp-btn-lyrics" class="fp-sub-btn" aria-label="歌詞を表示">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="8" y1="8.5" x2="16" y2="8.5"/><line x1="8" y1="12.5" x2="13" y2="12.5"/></svg>
+          </button>
           <button id="fp-btn-shuffle" class="fp-sub-btn" aria-label="シャッフル">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
           </button>
@@ -482,6 +1011,7 @@
     <input type="file" id="input-relink-bulk" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" multiple class="hidden">
     <input type="file" id="input-relink-single" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" class="hidden">
     <input type="file" id="input-image-picker" accept="image/*" class="hidden">
+    <input type="file" id="input-lrc-file" accept=".lrc,.txt,text/plain" class="hidden">
     <audio id="audio-engine" preload="auto" playsinline></audio>
     <canvas id="color-canvas" width="32" height="32" class="hidden"></canvas>
   </div>
